@@ -42,10 +42,10 @@ static const float PLACE_LIFT_MM = 0.25 * MM_PER_INCH;
 // Box footprint is square to the table frame.
 static const float BOX_SIZE_MM = 76.2;
 // Gripper body extent around the grip centre, added to the box footprint.
-static const float GRIPPER_RADIUS_MM = 45.0;
+static const float GRIPPER_RADIUS_MM = 15.0;
 // Gripper bottom above the box top whenever the gripper is over the box,
 // except for the final vertical drop at PLACE.
-static const float BOX_CLEARANCE_MM = 5.0;
+static const float BOX_CLEARANCE_MM = 2.5;
 static const float PLACE_XY_TOL_MM = 1.0;
 // The final straight-down approach may start once XY is this close to its
 // target. Below PLACE_XY_TOL_MM, since the planner estimates the distance
@@ -80,15 +80,16 @@ static const float GRIP_PRECLOSE_S = 0.05;
 static const float WIGGLE_SIZE_MM = 80.0;   // arc width along the shoulder swing
 static const float WIGGLE_RADIAL_SHIFT_MM = 16.0; // outward radial offset at mid-loop
 static const float WIGGLE_RADIAL_AMP_MM = 10.0;   // radial figure-8 half-amplitude
-static const float WIGGLE_LOOPS = 1;
-static const float WIGGLE_TIME_S = 1.35;
+static const float WIGGLE_LOOPS = 2;
+static const float WIGGLE_TIME_S = 2.10;
 // Easing from rest to the steady loop speed, and back.
-static const float WIGGLE_RAMP_S = 0.30;
+static const float WIGGLE_RAMP_S = 0.28;
 static const float WIGGLE_BOB_MM = 10.0;
+static const unsigned long POST_WIGGLE_PAUSE_MS = 350;
 // ---------------------------------------------------------------- motion
 
-static const float XY_SPEED = 700.0;  // mm/s, peak
-static const float XY_ACC = 3000.0;   // mm/s^2, peak
+static const float XY_SPEED = 700.0;  // mm/s, cruise
+static const float XY_ACC = 4500.0;   // mm/s^2, peak
 // Z uses an S-curve cruise profile (ramp-cruise-ramp) so it holds top speed
 // like a trapezoid while easing gently to zero velocity and acceleration.
 // Must stay below the Timer1 ceiling (TIMER_HZ / MIN_STEP_TICKS / STEPS_PER_MM = 172.4 mm/s).
@@ -677,20 +678,6 @@ static float minJerk(float u)
   return u * u * u * (10 + u * (-15 + 6 * u));
 }
 
-static float minJerkInv(float s)
-{
-  float lo = 0, hi = 1;
-  for (byte i = 0; i < 24; i++) {
-    float mid = (lo + hi) / 2;
-    if (minJerk(mid) < s) {
-      lo = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  return hi;
-}
-
 // Fraction done at time t of a min-jerk segment starting at t0.
 static float mj(float t, float t0, float dur)
 {
@@ -779,7 +766,7 @@ struct Traj {
   Point a, c;
   float ra, rc, tha, dth; // polar a and c, table frame
   float za, zs, zc;
-  float tUp, Tup, Rup, tXy, Txy, tDown, Tdown, Rdown;
+  float tUp, Tup, Rup, tXy, Txy, Rxy, tDown, Tdown, Rdown;
   float j0[2], j1[2];
 };
 
@@ -821,7 +808,7 @@ static Point trajXY(const Traj &tr, float t)
     float r = tr.ra + WIGGLE_RADIAL_SHIFT_MM * half + WIGGLE_RADIAL_AMP_MM * sin(2 * phi);
     return {r * cos(th), r * sin(th)};
   }
-  float s = mj(t, tr.tXy, tr.Txy);
+  float s = sc(t, tr.tXy, tr.Txy, tr.Rxy);
   float r = tr.ra + (tr.rc - tr.ra) * s;
   float th = tr.tha + tr.dth * s;
   return {r * cos(th), r * sin(th)};
@@ -986,10 +973,11 @@ static bool planWiggle(Traj &tr, Point centre, float za, float zs, float clearZ)
 // Evaluates one XY/Z overlap fraction in [0, 1] (1 = maximum diagonal overlap,
 // 0 = plain up-across-down), stretching Txy if needed to keep joint speeds legal.
 static Check tryOverlap(Traj &tr, float overlap, float tLift, float tReach, float xyTime,
-                        float nearFrac)
+                        float xyRamp, float nearFrac)
 {
   Check r = CHECK_SPEED;
   tr.Txy = xyTime;
+  tr.Rxy = xyRamp;
   for (byte i = 0; i < SPEED_RETRIES; i++) {
     tr.tXy = tLift + (1 - overlap) * (tr.Tup - tLift);
     float xyEnd = tr.tXy + tr.Txy;
@@ -1003,7 +991,9 @@ static Check tryOverlap(Traj &tr, float overlap, float tLift, float tReach, floa
     if (r != CHECK_SPEED) {
       return r;
     }
-    tr.Txy *= ratio * SPEED_STRETCH;
+    float scale = ratio * SPEED_STRETCH;
+    tr.Txy *= scale;
+    tr.Rxy *= scale;
   }
   return r;
 }
@@ -1034,11 +1024,13 @@ static bool planTransfer(Traj &tr, Point a, float za, Point c, float zc, float z
   float tLift = up > 0 ? scInv(min(liftClear, up) / up, tr.Tup, tr.Rup) : 0;
   float tReach = down > approach ? scInv((down - approach) / down, tr.Tdown, tr.Rdown) : 0;
   float arcLen = hypot(tr.rc - tr.ra, (tr.ra + tr.rc) / 2 * tr.dth);
-  float xyTime = durationFor(arcLen, XY_SPEED, XY_ACC);
+  float xyTime, xyRamp;
+  planZSeg(arcLen, XY_SPEED, XY_ACC, xyTime, xyRamp);
   // Fraction of the XY move after which it is within ARRIVE_TOL_MM of c.
-  float nearFrac = arcLen > ARRIVE_TOL_MM ? minJerkInv(1 - ARRIVE_TOL_MM / arcLen) : 0;
+  float nearFrac =
+      arcLen > ARRIVE_TOL_MM ? scInv(1 - ARRIVE_TOL_MM / arcLen, xyTime, xyRamp) / xyTime : 0;
 
-  Check r = tryOverlap(tr, 1.0f, tLift, tReach, xyTime, nearFrac);
+  Check r = tryOverlap(tr, 1.0f, tLift, tReach, xyTime, xyRamp, nearFrac);
   if (r == CHECK_OK) {
     return true;
   }
@@ -1046,7 +1038,7 @@ static bool planTransfer(Traj &tr, Point a, float za, Point c, float zc, float z
     reportCheck(r);
     return false;
   }
-  r = tryOverlap(tr, 0.0f, tLift, tReach, xyTime, nearFrac);
+  r = tryOverlap(tr, 0.0f, tLift, tReach, xyTime, xyRamp, nearFrac);
   if (r != CHECK_OK) {
     reportCheck(r);
     return false;
@@ -1055,7 +1047,7 @@ static bool planTransfer(Traj &tr, Point a, float za, Point c, float zc, float z
   bool loLoaded = true;
   for (byte i = 0; i < OVERLAP_ITERS; i++) {
     float mid = (lo + hi) / 2;
-    if (tryOverlap(tr, mid, tLift, tReach, xyTime, nearFrac) == CHECK_OK) {
+    if (tryOverlap(tr, mid, tLift, tReach, xyTime, xyRamp, nearFrac) == CHECK_OK) {
       lo = mid;
       loLoaded = true;
     } else {
@@ -1064,7 +1056,7 @@ static bool planTransfer(Traj &tr, Point a, float za, Point c, float zc, float z
     }
   }
   if (!loLoaded) {
-    tryOverlap(tr, lo, tLift, tReach, xyTime, nearFrac);
+    tryOverlap(tr, lo, tLift, tReach, xyTime, xyRamp, nearFrac);
   }
   return true;
 }
@@ -1432,6 +1424,7 @@ static bool runCycle()
   startGripper(gripperOpen);
   waitGripper();
   runMove(F("Rising and wiggle"), trajWiggle);
+  waitMs(POST_WIGGLE_PAUSE_MS);
   // Parks over the pick point, out of the way of the box, for the next cycle.
   runMove(F("Parking over the pick point"), trajPark);
   return true;

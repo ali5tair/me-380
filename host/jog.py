@@ -3,6 +3,7 @@
 Arrows jog X/Y along the base plate edges (Up = the plate's forward
 direction) for as long as they are held, W/S jog Z, F flips the elbow, O/C open and close the gripper,
 1/2 move XY over the cube (PICK) / target (PLACE) without changing Z,
+M moves straight out with Z at -75 mm (measure),
 H homes Z. Space toggles a latched stop: while stopped every motion key is
 ignored. Keys only act while this window has focus; losing focus stops the
 arm. Close the PlatformIO serial monitor first, it holds the port.
@@ -33,7 +34,7 @@ KEY_AXES = {
 }
 
 # Sent once per key press, ignoring key repeat.
-KEY_COMMANDS = {"f": "F", "o": "O", "c": "C", "1": "1", "2": "2"}
+KEY_COMMANDS = {"f": "F", "o": "O", "c": "C", "1": "1", "2": "2", "m": "M"}
 
 
 class Jog:
@@ -67,7 +68,7 @@ class Jog:
         )
         tk.Label(
             root,
-            text="Arrows: X/Y   W/S: Z   F: flip   O/C: gripper   1: cube   2: target   Space: stop/resume   H: home Z",
+            text="Arrows: X/Y   W/S: Z   F: flip   O/C: gripper   1: cube   2: target   M: measure   Space: stop/resume   H: home Z",
             font=("Consolas", 10),
         ).pack(padx=10, anchor="w")
         self.stop_label = tk.Label(root, font=("Consolas", 14, "bold"), fg="white")

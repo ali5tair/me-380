@@ -32,6 +32,7 @@
 //   C            close the gripper
 //   1            move XY over the cube (PICK), without changing Z
 //   2            move XY above the target (PLACE), without changing Z
+//   M            move straight out (0, 0) with Z at -75 mm (measure)
 // Replies:
 //   P x y z t1 t2   table-frame position (mm) and joint angles (deg), every REPORT_MS
 //   I <text>        info
@@ -46,6 +47,7 @@ struct Point {
 // Table frame, mm; kept in sync with PICK / PLACE in main.cpp.
 static const Point PICK = {136.0, 84.0};   // cube
 static const Point PLACE = {-45.0, 159.0}; // target
+static const float MEASURE_Z_MM = -75.0;   // straight out (0, 0), 75 mm down
 
 // ---------------------------------------------------------------- arm
 
@@ -171,6 +173,8 @@ static u8 jointIds[2] = {SHOULDER_ID, ELBOW_ID};
 // ---------------------------------------------------------------- state
 
 static bool ready = false;
+static bool homed = false;
+static bool warnedNotHomed = false;
 static int elbowDir = 1;
 static float curT1 = 0, curT2 = 0; // commanded joint angles, deg
 static s16 curCounts[2] = {CENTER, CENTER};
@@ -184,6 +188,8 @@ static bool swinging = false;
 static float swingT1 = 0, swingT2 = 0;
 static int swingDir = 1;
 static bool zBlocked = false;
+static bool zMoving = false;
+static float zTargetMm = 0;
 static bool gripperReady = false;
 
 static volatile long zSteps = 0;
@@ -560,14 +566,15 @@ static void moveZDown(float mm, float speed)
   setZRate(0);
 }
 
-static void homeZ()
+static bool homeZ()
 {
   vz = 0;
   setZRate(0);
   if (!Z_HOME_ENABLED) {
     setZSteps(lround(Z_MAX_MM * STEPS_PER_MM));
+    homed = true;
     Serial.println(F("I no Z switch: current Z set as the top"));
-    return;
+    return true;
   }
   Serial.println(F("I homing Z"));
   setZLimits(LONG_MIN, LONG_MAX);
@@ -576,10 +583,13 @@ static void homeZ()
     setZSteps(lround(Z_MAX_MM * STEPS_PER_MM));
     setZLimits(lround(Z_MIN_MM * STEPS_PER_MM), lround(Z_MAX_MM * STEPS_PER_MM));
     moveZDown(Z_HOME_CLEAR_MM, Z_HOME_SPEED);
+    homed = true;
     Serial.println(F("I Z homed"));
+    return true;
   } else {
     Serial.println(F("E Z switch not found; Z position unknown"));
     setZLimits(lround(Z_MIN_MM * STEPS_PER_MM), lround(Z_MAX_MM * STEPS_PER_MM));
+    return false;
   }
 }
 
@@ -720,6 +730,21 @@ static void startGoto(Point targetTable, const __FlashStringHelper *name)
   Serial.println(name);
 }
 
+// Joint-space move to straight out (0, 0) with Z at MEASURE_Z_MM.
+static void startMeasure()
+{
+  swingT1 = 0;
+  swingT2 = 0;
+  swingDir = elbowSideOf(0);
+  swinging = true;
+  vx = vy = 0;
+  xyBlocked = false;
+  zTargetMm = constrain(MEASURE_Z_MM, Z_MIN_MM, Z_MAX_MM);
+  zMoving = true;
+  zBlocked = false;
+  Serial.println(F("I moving to measure"));
+}
+
 static void stepSwing()
 {
   float d1 = swingT1 - curT1;
@@ -744,6 +769,22 @@ static void stepSwing()
   pos = fk(curT1, curT2);
 }
 
+static void stepZTarget(float dt)
+{
+  float z = readZSteps() / STEPS_PER_MM;
+  float err = zTargetMm - z;
+  if (fabs(err) <= 0.1f) {
+    vz = 0;
+    setZRate(0);
+    zMoving = false;
+    return;
+  }
+  float maxSpeed = min(Z_MAX_SPEED, sqrt(2 * Z_ACC * fabs(err)));
+  float target = err > 0 ? maxSpeed : -maxSpeed;
+  vz = approach(vz, target, Z_ACC * dt);
+  setZRate(vz * STEPS_PER_MM);
+}
+
 static void jogZ(float dt)
 {
   float z = readZSteps() / STEPS_PER_MM;
@@ -765,6 +806,7 @@ static void stopAll()
 {
   cmdVx = cmdVy = cmdVz = 0;
   vx = vy = vz = 0;
+  zMoving = false;
   setZRate(0);
 }
 
@@ -805,15 +847,28 @@ static void handleVelocity(char *s)
   cmdVx = v[0] * scale;
   cmdVy = v[1] * scale;
   cmdVz = constrain(v[2], -Z_MAX_SPEED, Z_MAX_SPEED);
+  if (cmdVz != 0) {
+    zMoving = false;
+  }
   lastCmdMs = millis();
 }
 
 static void handleLine(char *s)
 {
+  if (!homed && s[0] != 'H' && s[0] != 'S') {
+    if (s[0] != 'V' || !warnedNotHomed) {
+      Serial.println(F("E not homed; press H to home"));
+      if (s[0] == 'V') {
+        warnedNotHomed = true;
+      }
+    }
+    return;
+  }
   switch (s[0]) {
   case 'V': handleVelocity(s + 1); break;
   case 'S':
     stopAll();
+    warnedNotHomed = false;
     if (swinging) {
       swinging = false;
       pos = fk(curT1, curT2);
@@ -828,14 +883,24 @@ static void handleLine(char *s)
       startFlip();
     }
     break;
-  case 'H':
+  case 'H': {
     stopAll();
-    homeZ();
+    warnedNotHomed = false;
+    bool firstHome = !homed;
+    if (homeZ() && firstHome && fabs(curT2) < ELBOW_SIDE_BAND_DEG) {
+      if (startSwing(PREFERRED_ELBOW_DIR)) {
+        Serial.println(F("I bending elbow off straight"));
+      } else {
+        Serial.println(F("E can't bend elbow off straight here; jog or press F"));
+      }
+    }
     break;
+  }
   case 'O': moveGripper(gripperOpen); break;
   case 'C': moveGripper(gripperClose); break;
   case '1': startGoto(PICK, F("cube")); break;
   case '2': startGoto(PLACE, F("target")); break;
+  case 'M': startMeasure(); break;
   default: Serial.println(F("E unknown command")); break;
   }
 }
@@ -882,21 +947,9 @@ void setup()
     return;
   }
   initGripper();
-  if (Z_HOME_ENABLED) {
-    homeZ();
-  } else {
-    Serial.println(F("I no Z switch: assuming Z is at the top"));
-  }
   ready = true;
   lastTickMs = millis();
-  Serial.println(F("I ready"));
-  if (fabs(curT2) < ELBOW_SIDE_BAND_DEG) {
-    if (startSwing(PREFERRED_ELBOW_DIR)) {
-      Serial.println(F("I bending elbow off straight"));
-    } else {
-      Serial.println(F("E can't bend elbow off straight here; jog or press F"));
-    }
-  }
+  Serial.println(F("I press H to home Z before moving"));
 }
 
 void loop()
@@ -909,7 +962,7 @@ void loop()
   if (now - lastCmdMs > WATCHDOG_MS) {
     cmdVx = cmdVy = cmdVz = 0;
   }
-  if (now - lastTickMs >= TICK_MS) {
+  if (homed && now - lastTickMs >= TICK_MS) {
     float dt = min((now - lastTickMs) / 1000.0, 0.05);
     lastTickMs = now;
     if (swinging) {
@@ -917,7 +970,11 @@ void loop()
     } else {
       jogXY(dt);
     }
-    jogZ(dt);
+    if (zMoving) {
+      stepZTarget(dt);
+    } else {
+      jogZ(dt);
+    }
   }
   if (now - lastReportMs >= REPORT_MS) {
     lastReportMs = now;

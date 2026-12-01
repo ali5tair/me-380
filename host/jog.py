@@ -2,6 +2,7 @@
 
 Arrows jog X/Y along the base plate edges (Up = the plate's forward
 direction) for as long as they are held, W/S jog Z, F flips the elbow, O/C open and close the gripper,
+1/2 move XY over the cube (PICK) / target (PLACE) without changing Z,
 H homes Z. Space toggles a latched stop: while stopped every motion key is
 ignored. Keys only act while this window has focus; losing focus stops the
 arm. Close the PlatformIO serial monitor first, it holds the port.
@@ -32,7 +33,7 @@ KEY_AXES = {
 }
 
 # Sent once per key press, ignoring key repeat.
-KEY_COMMANDS = {"f": "F", "o": "O", "c": "C"}
+KEY_COMMANDS = {"f": "F", "o": "O", "c": "C", "1": "1", "2": "2"}
 
 
 class Jog:
@@ -66,13 +67,15 @@ class Jog:
         )
         tk.Label(
             root,
-            text="Arrows: X/Y   W/S: Z   F: flip elbow   O/C: gripper   Space: stop/resume   H: home Z",
+            text="Arrows: X/Y   W/S: Z   F: flip   O/C: gripper   1: cube   2: target   Space: stop/resume   H: home Z",
             font=("Consolas", 10),
         ).pack(padx=10, anchor="w")
         self.stop_label = tk.Label(root, font=("Consolas", 14, "bold"), fg="white")
         self.stop_label.pack(padx=10, pady=(4, 0), anchor="w")
         self.show_stopped()
-        self.log = tk.Text(root, height=10, width=60, font=("Consolas", 10), state="disabled")
+        self.log = tk.Text(
+            root, height=10, width=60, font=("Consolas", 10), state="disabled"
+        )
         self.log.pack(padx=10, pady=10, fill="both", expand=True)
 
         root.bind("<KeyPress>", self.on_press)
@@ -179,11 +182,15 @@ class Jog:
             line = self.lines.get()
             parts = line.split()
             if parts[:1] == ["P"] and len(parts) == 6:
-                x, y, z, t1, t2 = parts[1:]
-                self.pos_var.set(
-                    f"X {float(x):8.2f}  Y {float(y):8.2f}  Z {float(z):8.2f} mm\n"
-                    f"shoulder {float(t1):6.1f}  elbow {float(t2):6.1f} deg"
-                )
+                try:
+                    x, y, z, t1, t2 = (float(p) for p in parts[1:])
+                except ValueError:
+                    self.add_log(line)
+                else:
+                    self.pos_var.set(
+                        f"X {x:8.2f}  Y {y:8.2f}  Z {z:8.2f} mm\n"
+                        f"shoulder {t1:6.1f}  elbow {t2:6.1f} deg"
+                    )
             elif line:
                 self.add_log(line)
         self.root.after(POLL_MS, self.poll_lines)

@@ -6,7 +6,8 @@
 #include <util/atomic.h>
 
 // SCARA pick-and-place demo, run from the PlatformIO serial monitor (115200).
-// On power-up Z homes to the top. Then, in a loop: asks for the target box
+// On power-up waits for serial command h to home Z to the top (nothing else
+// runs until Z is homed). Then, in a loop: asks for the target box
 // height (0.5, 2 or 4 in), picks the part off the table at PICK, places it on
 // the box at PLACE, rises, does a little dance and asks again. Type s at any
 // time during motion to stop everything.
@@ -28,10 +29,10 @@ struct Point {
 
 // ---------------------------------------------------------------- task
 
-static const Point PICK = {133.73, 81.8};  // table frame, mm
+static const Point PICK = {136.0, 84.0};  // table frame, mm
 // Box centre, table frame, mm. Shifted 15 mm toward the base along a line
 // 14.155 deg CW of +Y (delta ≈ -3.67, -14.54).
-static const Point PLACE = {-42.87, 154.96};
+static const Point PLACE = {-45.0, 159.0};
 
 static const float MM_PER_INCH = 25.4;
 static const float TARGET_HEIGHTS_IN[] = {0.5, 2.0, 4.0};
@@ -44,7 +45,7 @@ static const float BOX_SIZE_MM = 76.2;
 static const float GRIPPER_RADIUS_MM = 45.0;
 // Gripper bottom above the box top whenever the gripper is over the box,
 // except for the final vertical drop at PLACE.
-static const float BOX_CLEARANCE_MM = 20.0;
+static const float BOX_CLEARANCE_MM = 5.0;
 static const float PLACE_XY_TOL_MM = 1.0;
 // The final straight-down approach may start once XY is this close to its
 // target. Below PLACE_XY_TOL_MM, since the planner estimates the distance
@@ -52,43 +53,56 @@ static const float PLACE_XY_TOL_MM = 1.0;
 static const float ARRIVE_TOL_MM = 0.5;
 // Lowest travel height, so the gripper passes over the part at PICK.
 static const float CRUISE_MIN_MM = 40.0;
-// Straight up before moving sideways, and straight down for the last stretch.
-static const float LIFT_CLEAR_MM = 30.0;
+// Straight up just enough to clear the table before climbing diagonally, and
+// straight down for the last stretch onto the part.
+static const float LIFT_CLEAR_MM = 2.0;
 static const float PICK_APPROACH_MM = 40.0;
-static const float PLACE_APPROACH_MM = 15.0;
 // After the release the gripper rises to travel height, but at least this far
 // above the top of the cube sitting on the box, before dancing over it.
 static const float CUBE_HEIGHT_MM = 20.0;
-static const float CUBE_CLEARANCE_MM = 10.0;
+static const float CUBE_CLEARANCE_MM = 3.0;
 
-// Gripper waits end when the servo reports it has stopped (or stalled on the
-// part), but no sooner than GRIP_MIN_MS and no later than GRIP_TIMEOUT_MS.
-static const unsigned long GRIP_MIN_MS = 100;
-static const unsigned long GRIP_TIMEOUT_MS = 800;
+// Gripper waits end once the jaws have actually moved toward target and either
+// reached it or stalled firmly on the part (never earlier than GRIP_MIN_MS).
+static const unsigned long GRIP_MIN_MS = 60;
+static const unsigned long GRIP_TIMEOUT_MS = 450;
 static const unsigned long GRIP_POLL_MS = 10;
+static const int GRIP_ARRIVE_COUNTS = 4;
+static const int GRIP_MIN_MOVE_COUNTS = 20;
+static const int GRIP_STILL_COUNTS = 4;
+static const byte GRIP_STILL_POLLS = 2;
+// Start closing the gripper this far before the descent finishes: at 50 ms
+// before touchdown Z is already 0.18 mm above the table (seated around the cube).
+static const float GRIP_PRECLOSE_S = 0.05;
 
-// Wiggle dance: figure-8 in XY with a Z bob.
-static const float WIGGLE_SIZE_MM = 30.0; // width; the height is half of it
+// Wiggle dance: polar figure-8 sweeping into the open workspace from PLACE,
+// with a Z bob. Sweeping in -theta/+r keeps well clear of the joint limits near PLACE.
+static const float WIGGLE_SIZE_MM = 80.0;   // arc width along the shoulder swing
+static const float WIGGLE_RADIAL_SHIFT_MM = 16.0; // outward radial offset at mid-loop
+static const float WIGGLE_RADIAL_AMP_MM = 10.0;   // radial figure-8 half-amplitude
 static const float WIGGLE_LOOPS = 1;
-static const float WIGGLE_TIME_S = 3.0;
+static const float WIGGLE_TIME_S = 1.35;
 // Easing from rest to the steady loop speed, and back.
-static const float WIGGLE_RAMP_S = 0.75;
-static const float WIGGLE_BOB_MM = 8.0;
+static const float WIGGLE_RAMP_S = 0.30;
+static const float WIGGLE_BOB_MM = 10.0;
 // ---------------------------------------------------------------- motion
 
-static const float XY_SPEED = 350.0;  // mm/s, peak
-static const float XY_ACC = 1000.0;   // mm/s^2, peak
-static const float Z_SPEED = 250.0;   // mm/s, peak
-static const float Z_ACC = 300.0;    // mm/s^2, peak
+static const float XY_SPEED = 700.0;  // mm/s, peak
+static const float XY_ACC = 3000.0;   // mm/s^2, peak
+// Z uses an S-curve cruise profile (ramp-cruise-ramp) so it holds top speed
+// like a trapezoid while easing gently to zero velocity and acceleration.
+// Must stay below the Timer1 ceiling (TIMER_HZ / MIN_STEP_TICKS / STEPS_PER_MM = 172.4 mm/s).
+static const float Z_SPEED = 160.0;   // mm/s, cruise
+static const float Z_ACC = 750.0;     // mm/s^2, peak
 // Joint-space move from the power-up pose.
 static const float JOINT_SPEED_DEG = 60.0;
 static const float JOINT_ACC_DEG = 200.0;
 // Below the servos' ~300 deg/s.
 static const float MAX_JOINT_SPEED_DEG = 240.0;
 
-// Overlap of Z and XY motion is tried from full down to none in this many steps.
-static const byte OVERLAP_STEPS = 8;
-static const int VALIDATE_SAMPLES = 200;
+// Binary-search iterations to find the earliest safe diagonal XY/Z overlap.
+static const byte OVERLAP_ITERS = 5;
+static const int VALIDATE_SAMPLES = 80;
 static const byte SPEED_RETRIES = 4;
 static const float SPEED_STRETCH = 1.05;
 static const float CHECK_EPS_MM = 0.05;
@@ -98,16 +112,17 @@ static const unsigned long Z_TICK_MS = 5;
 // Z steps toward where the trajectory will be this far ahead.
 static const float Z_LEAD_S = 0.02;
 static const float Z_RATE_MARGIN = 1.5;
-// Servo goals are sent this far ahead along the trajectory.
-static const float JOINT_LEAD_S = 0.04;
-static const float Z_SETTLE_SPEED = 2.0; // mm/s
+// Servo goals are sent this far ahead along the trajectory; speeds are set
+// closed-loop from actual servo positions to close any lag continuously.
+static const float JOINT_LEAD_S = 0.06;
+static const float Z_SETTLE_SPEED = 10.0; // mm/s
 static const unsigned long Z_SETTLE_TIMEOUT_MS = 3000;
-// After each move, both joints must read back within ARM_ARRIVE_COUNTS of the
-// final goal before anything else happens; the remaining gap is closed in
-// about ARM_CATCHUP_S.
-static const int ARM_ARRIVE_COUNTS = 2;
-static const float ARM_CATCHUP_S = 0.1;
-static const unsigned long ARM_ARRIVE_TIMEOUT_MS = 600;
+// After each XY move, wait until both joints read back within ARM_ARRIVE_COUNTS
+// (or come to rest within ARM_SETTLE_COUNTS) before the next move starts.
+static const int ARM_ARRIVE_COUNTS = 3;
+static const int ARM_SETTLE_COUNTS = 6;
+static const float ARM_CATCHUP_S = JOINT_LEAD_S;
+static const unsigned long ARM_ARRIVE_TIMEOUT_MS = 250;
 static const unsigned long ARM_POLL_MS = 10;
 // A move that starts farther than this from where the arm is would jump.
 static const float START_TOL_MM = 1.0;
@@ -161,8 +176,8 @@ struct GripperEeprom {
 };
 static int gripperOpen = 0;
 static int gripperClose = 0;
-static const u16 GRIPPER_SPEED = 1500; // counts/s
-static const byte GRIPPER_ACC = 50;
+static const u16 GRIPPER_SPEED = 3000; // counts/s
+static const byte GRIPPER_ACC = 0;
 
 // ---------------------------------------------------------------- Z
 
@@ -182,7 +197,7 @@ static const byte Z_SWITCH_PRESSED = HIGH;
 static const float LEAD_MM = 8.0;
 static const float PULSES_PER_REV = 1600;
 static const float STEPS_PER_MM = PULSES_PER_REV / LEAD_MM;
-static const float Z_TRAVEL_MM = 150.0;
+static const float Z_TRAVEL_MM = 143.0;
 static const float Z_MAX_MM = 0.0;
 static const float Z_MIN_MM = -Z_TRAVEL_MM;
 // Highest Z after homing, so motion never presses the switch.
@@ -195,15 +210,16 @@ static const float SWITCH_TO_GRIP_MM = 94.6;
 static const unsigned int STEP_PULSE_US = 5;
 static const unsigned int DIR_SETUP_US = 10;
 
-static const float Z_HOME_SPEED = 5.0; // mm/s
+static const float Z_HOME_SPEED = 15.0; // mm/s
 // Step down this far with the switch reading pressed: if it is still
 // pressed, there is no switch.
 static const float Z_PROBE_MM = 3.0;
 
-// Timer1 at /8 prescale: 2 MHz, so 65535 ticks (~31 steps/s) is the slowest rate.
+// Timer1 at /8 prescale: 2 MHz, so 65535 ticks (~31 steps/s) is the slowest rate
+// and MIN_STEP_TICKS = 58 gives 34,483 steps/s (172.4 mm/s) max.
 static const float TIMER_HZ = 2000000.0;
 static const float MIN_STEP_RATE = 31.0;
-static const uint16_t MIN_STEP_TICKS = 100;
+static const uint16_t MIN_STEP_TICKS = 58;
 
 // ---------------------------------------------------------------- bus
 
@@ -218,8 +234,13 @@ static u8 jointIds[2] = {SHOULDER_ID, ELBOW_ID};
 // ---------------------------------------------------------------- state
 
 static bool ready = false;
+static bool homed = false;
 static bool armPlaced = false;
 static bool gripperReady = false;
+static unsigned long gripStartMs = 0;
+static bool gripSkipWait = false;
+static int gripTarget = 0;
+static int gripStartPos = -1;
 static float curT1 = 0, curT2 = 0; // commanded joint angles, deg
 static Point curPos = {0, L1 + L2}; // table frame
 static float curZ = 0;
@@ -231,6 +252,10 @@ static volatile long zMaxSteps = LONG_MAX;
 static volatile int8_t zDir = 0;
 static volatile bool switchPresent = false;
 static int8_t zDirSet = 0;
+static volatile uint8_t *zStepPort = nullptr;
+static uint8_t zStepMask = 0;
+static volatile uint8_t *zHomePort = nullptr;
+static uint8_t zHomeMask = 0;
 
 // ---------------------------------------------------------------- kinematics
 
@@ -344,22 +369,31 @@ static int readWordRetry(byte id, byte addr)
 }
 
 // q is the trajectory JOINT_LEAD_S ahead of qNow. Each servo is sent q as its
-// goal at the trajectory's own speed, so it is always still travelling when
-// the next goal arrives instead of reaching each goal and pausing.
+// goal at a speed proportional to the distance from its actual position (just
+// like trackZ), so tracking lag is closed continuously instead of building up
+// and stalling during deceleration. If a bus read drops on a tick, the previous
+// lag estimate is reused so commanded speed stays smooth.
 static void jointCounts(const float q[2], s16 counts[2])
 {
   counts[0] = toCounts(q[0], SHOULDER_SIGN, SHOULDER_EEPROM_COUNTS);
   counts[1] = toCounts(q[1], ELBOW_SIGN, ELBOW_EEPROM_COUNTS);
 }
 
-static void sendJoints(const float q[2], const float qNow[2])
+static void sendJoints(const float q[2], const float qNow[2], int lag[2])
 {
-  s16 target[2];
+  s16 target[2], nowCounts[2];
   jointCounts(q, target);
+  jointCounts(qNow, nowCounts);
   u16 speed[2];
   u8 acc[2] = {0, 0};
   for (byte i = 0; i < 2; i++) {
-    float cps = fabs(q[i] - qNow[i]) * COUNTS_PER_DEG / JOINT_LEAD_S;
+    int pos = st.ReadPos(jointIds[i]);
+    if (pos >= 0 && pos < 4096) {
+      lag[i] = nowCounts[i] - pos;
+    } else {
+      pos = nowCounts[i] - lag[i];
+    }
+    float cps = abs(target[i] - pos) / JOINT_LEAD_S;
     speed[i] = (u16)constrain(cps, MIN_SERVO_SPEED, MAX_SERVO_SPEED);
   }
   st.SyncWritePosEx(jointIds, 2, target, speed, acc);
@@ -426,8 +460,14 @@ static void initGripper()
 
 static void moveGripper(int target)
 {
-  if (gripperReady) {
-    st.WritePosEx(GRIPPER_ID, target, GRIPPER_SPEED, GRIPPER_ACC);
+  if (!gripperReady) {
+    return;
+  }
+  for (byte i = 0; i < READ_TRIES; i++) {
+    if (st.WritePosEx(GRIPPER_ID, target, GRIPPER_SPEED, GRIPPER_ACC) == 1) {
+      return;
+    }
+    delay(2);
   }
 }
 
@@ -445,11 +485,13 @@ static void initZTimer()
   }
 }
 
-static bool zSwitchPressed()
+static inline bool zSwitchPressed()
 {
-  return digitalRead(Z_HOME_PIN) == Z_SWITCH_PRESSED;
+  return ((*zHomePort & zHomeMask) != 0) == (Z_SWITCH_PRESSED == HIGH);
 }
 
+// Uses direct port I/O so the ISR stays well under the 20 us Serial2 RX
+// overrun window at 1 Mbps while servos are polled during motion.
 ISR(TIMER1_COMPA_vect)
 {
   int8_t d = zDir;
@@ -466,9 +508,9 @@ ISR(TIMER1_COMPA_vect)
   } else if (zSteps <= zMinSteps) {
     return;
   }
-  digitalWrite(Z_STEP_PIN, HIGH);
+  *zStepPort |= zStepMask;
   delayMicroseconds(STEP_PULSE_US);
-  digitalWrite(Z_STEP_PIN, LOW);
+  *zStepPort &= ~zStepMask;
   zSteps += d;
 }
 
@@ -671,55 +713,113 @@ static float durationFor(float d, float vmax, float amax)
   return max(1.875 * d / vmax, sqrt(5.7735 * d / amax));
 }
 
+// Smooth S-curve segment (ramp-cruise-ramp) with continuous acceleration and
+// zero velocity/acceleration at both ends. Uses the same x^3(1 - x/2) ramp as
+// wigglePhase: peak accel = 1.5 * vmax / ramp, ramp distance = 0.5 * vmax * ramp.
+static void planZSeg(float d, float vmax, float amax, float &dur, float &ramp)
+{
+  d = fabs(d);
+  if (d < 0.01f) {
+    dur = ramp = 0;
+    return;
+  }
+  float dMin = 1.5f * vmax * vmax / amax;
+  if (d >= dMin) {
+    ramp = 1.5f * vmax / amax;
+    dur = 2 * ramp + (d - dMin) / vmax;
+  } else {
+    ramp = sqrt(1.5f * d / amax);
+    dur = 2 * ramp;
+  }
+}
+
+static float sc(float t, float t0, float dur, float ramp)
+{
+  if (t <= t0) {
+    return 0;
+  }
+  if (dur <= 0 || t >= t0 + dur) {
+    return 1;
+  }
+  float u = t - t0;
+  float w = 1.0f / (dur - ramp);
+  if (u < ramp) {
+    float x = u / ramp;
+    return w * ramp * x * x * x * (1 - x / 2);
+  }
+  if (u > dur - ramp) {
+    float x = (dur - u) / ramp;
+    return 1 - w * ramp * x * x * x * (1 - x / 2);
+  }
+  return w * (u - ramp / 2);
+}
+
+static float scInv(float s, float dur, float ramp)
+{
+  float lo = 0, hi = dur;
+  for (byte i = 0; i < 24; i++) {
+    float mid = (lo + hi) / 2;
+    if (sc(mid, 0, dur, ramp) < s) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return hi;
+}
+
 enum TrajKind : byte { TRANSFER, JOINT_MOVE, WIGGLE };
 
 // TRANSFER: XY arcs a -> c around the shoulder; Z up za -> zs, then down zs -> zc.
 // JOINT_MOVE: joints j0 -> j1 at constant za.
-// WIGGLE: figure-8 around a, Z bobbing above za.
+// WIGGLE: rises za -> zs then sweeps a polar figure-8 from a with a Z bob.
 struct Traj {
   TrajKind kind;
   float T;
   Point a, c;
   float ra, rc, tha, dth; // polar a and c, table frame
   float za, zs, zc;
-  float tUp, Tup, tXy, Txy, tDown, Tdown;
+  float tUp, Tup, Rup, tXy, Txy, tDown, Tdown, Rdown;
   float j0[2], j1[2];
 };
 
-// Two buffers, so a move can be planned before the one ahead of it has run.
-static Traj trajA, trajB;
+// Full cycle pre-planned up front so there is zero CPU planning during motion.
+static Traj trajSwing, trajDown, trajCarry, trajWiggle, trajPark;
 
 // Eases up to a steady loop speed over WIGGLE_RAMP_S, holds it, and eases back
 // down, with continuous acceleration throughout, so every loop is traced at
-// the same speed.
+// the same speed. Starts at t = tr.tXy for duration tr.Txy.
 static float wigglePhase(const Traj &tr, float t)
 {
+  float u = t - tr.tXy;
   float total = TWO_PI * WIGGLE_LOOPS;
-  float ramp = min(WIGGLE_RAMP_S, tr.T / 2);
-  float w = total / (tr.T - ramp);
-  if (t <= 0) {
+  if (u <= 0) {
     return 0;
   }
-  if (t >= tr.T) {
+  if (tr.Txy <= 0 || u >= tr.Txy) {
     return total;
   }
-  if (t < ramp) {
-    float x = t / ramp;
+  float ramp = min(WIGGLE_RAMP_S, tr.Txy / 2);
+  float w = total / (tr.Txy - ramp);
+  if (u < ramp) {
+    float x = u / ramp;
     return w * ramp * x * x * x * (1 - x / 2);
   }
-  if (t > tr.T - ramp) {
-    float x = (tr.T - t) / ramp;
+  if (u > tr.Txy - ramp) {
+    float x = (tr.Txy - u) / ramp;
     return total - w * ramp * x * x * x * (1 - x / 2);
   }
-  return w * (t - ramp / 2);
+  return w * (u - ramp / 2);
 }
 
 static Point trajXY(const Traj &tr, float t)
 {
   if (tr.kind == WIGGLE) {
     float phi = wigglePhase(tr, t);
-    float amp = WIGGLE_SIZE_MM / 2;
-    return {tr.a.x + amp * sin(phi), tr.a.y + amp / 2 * sin(2 * phi)};
+    float half = (1 - cos(phi)) / 2;
+    float th = tr.tha - (WIGGLE_SIZE_MM / tr.ra) * half;
+    float r = tr.ra + WIGGLE_RADIAL_SHIFT_MM * half + WIGGLE_RADIAL_AMP_MM * sin(2 * phi);
+    return {r * cos(th), r * sin(th)};
   }
   float s = mj(t, tr.tXy, tr.Txy);
   float r = tr.ra + (tr.rc - tr.ra) * s;
@@ -731,9 +831,13 @@ static float trajZ(const Traj &tr, float t)
 {
   switch (tr.kind) {
   case TRANSFER:
-    return tr.za + (tr.zs - tr.za) * mj(t, tr.tUp, tr.Tup) -
-           (tr.zs - tr.zc) * mj(t, tr.tDown, tr.Tdown);
-  case WIGGLE: return tr.za + WIGGLE_BOB_MM * (1 - cos(wigglePhase(tr, t))) / 2;
+    return tr.za + (tr.zs - tr.za) * sc(t, tr.tUp, tr.Tup, tr.Rup) -
+           (tr.zs - tr.zc) * sc(t, tr.tDown, tr.Tdown, tr.Rdown);
+  case WIGGLE: {
+    float zBase = tr.za + (tr.zs - tr.za) * sc(t, tr.tUp, tr.Tup, tr.Rup);
+    float bob = min(WIGGLE_BOB_MM, max(0.0f, Z_CEILING_MM - tr.zs));
+    return zBase + bob * (1 - cos(wigglePhase(tr, t))) / 2;
+  }
   default: return tr.za;
   }
 }
@@ -754,6 +858,21 @@ enum Check : byte { CHECK_OK, CHECK_REACH, CHECK_BOX, CHECK_SPEED };
 // speedRatio > 1 means the fastest joint is that many times over its limit.
 static Check checkTraj(const Traj &tr, float &speedRatio)
 {
+  if (tr.kind == TRANSFER && tr.Txy == 0) {
+    float zLo = min(tr.za, tr.zc);
+    if (zLo < Z_MIN_MM - CHECK_EPS_MM || tr.zs > Z_CEILING_MM + CHECK_EPS_MM) {
+      return CHECK_REACH;
+    }
+    float q[2];
+    if (!ikSolve(tableToRobot(tr.a), ELBOW_DIR, q[0], q[1]) || !jointsInLimits(q[0], q[1])) {
+      return CHECK_REACH;
+    }
+    if (heightOf(zLo) < minHeightAt(tr.a) - CHECK_EPS_MM) {
+      return CHECK_BOX;
+    }
+    speedRatio = 0;
+    return CHECK_OK;
+  }
   int n = tr.T > 0 ? VALIDATE_SAMPLES : 0;
   float dt = n > 0 ? tr.T / n : 0;
   float prev[2] = {0, 0};
@@ -765,15 +884,17 @@ static Check checkTraj(const Traj &tr, float &speedRatio)
       return CHECK_REACH;
     }
     float q[2];
-    if (!trajJoints(tr, t, q[0], q[1])) {
-      return CHECK_REACH;
+    Point p;
+    if (tr.kind == JOINT_MOVE) {
+      trajJoints(tr, t, q[0], q[1]);
+      p = robotToTable(fk(q[0], q[1]));
+    } else {
+      p = trajXY(tr, t);
+      if (!ikSolve(tableToRobot(p), ELBOW_DIR, q[0], q[1]) || !jointsInLimits(q[0], q[1])) {
+        return CHECK_REACH;
+      }
     }
-    // A joint move runs in a straight line in joint space, from wherever the
-    // arm powered up, so only its end needs to be inside the limits.
-    if (tr.kind != JOINT_MOVE && !jointsInLimits(q[0], q[1])) {
-      return CHECK_REACH;
-    }
-    if (heightOf(z) < minHeightAt(robotToTable(fk(q[0], q[1]))) - CHECK_EPS_MM) {
+    if (heightOf(z) < minHeightAt(p) - CHECK_EPS_MM) {
       return CHECK_BOX;
     }
     if (i > 0) {
@@ -796,7 +917,7 @@ static void reportCheck(Check r)
   }
 }
 
-// Stretches the whole trajectory until the joints are slow enough.
+// Stretches the trajectory until the joints are slow enough.
 static bool finishPlan(Traj &tr)
 {
   Check r = CHECK_SPEED;
@@ -806,7 +927,12 @@ static bool finishPlan(Traj &tr)
     if (r != CHECK_SPEED) {
       break;
     }
-    tr.T *= ratio * SPEED_STRETCH;
+    if (tr.kind == WIGGLE) {
+      tr.Txy *= ratio * SPEED_STRETCH;
+      tr.T = max(tr.Tup, tr.tXy + tr.Txy);
+    } else {
+      tr.T *= ratio * SPEED_STRETCH;
+    }
   }
   if (r != CHECK_OK) {
     reportCheck(r);
@@ -837,20 +963,56 @@ static bool planJointMove(Traj &tr, float t1, float t2)
   return finishPlan(tr);
 }
 
-static bool planWiggle(Traj &tr, Point centre, float z)
+// Rises from za to zs at centre, launching the XY figure-8 as soon as Z clears
+// clearZ (top of the released cube), with no stop between rising and dancing.
+static bool planWiggle(Traj &tr, Point centre, float za, float zs, float clearZ)
 {
   tr.kind = WIGGLE;
   tr.a = centre;
-  tr.za = z;
-  tr.T = WIGGLE_TIME_S;
+  tr.ra = hypot(centre.x, centre.y);
+  tr.tha = atan2(centre.y, centre.x);
+  tr.za = za;
+  tr.zs = min(Z_CEILING_MM, max(zs, za));
+  float up = tr.zs - tr.za;
+  tr.tUp = 0;
+  planZSeg(up, Z_SPEED, Z_ACC, tr.Tup, tr.Rup);
+  float clearUp = max(0.0f, min(clearZ, tr.zs) - tr.za);
+  tr.tXy = up > 0 ? scInv(clearUp / up, tr.Tup, tr.Rup) : 0;
+  tr.Txy = WIGGLE_TIME_S;
+  tr.T = max(tr.Tup, tr.tXy + tr.Txy);
   return finishPlan(tr);
+}
+
+// Evaluates one XY/Z overlap fraction in [0, 1] (1 = maximum diagonal overlap,
+// 0 = plain up-across-down), stretching Txy if needed to keep joint speeds legal.
+static Check tryOverlap(Traj &tr, float overlap, float tLift, float tReach, float xyTime,
+                        float nearFrac)
+{
+  Check r = CHECK_SPEED;
+  tr.Txy = xyTime;
+  for (byte i = 0; i < SPEED_RETRIES; i++) {
+    tr.tXy = tLift + (1 - overlap) * (tr.Tup - tLift);
+    float xyEnd = tr.tXy + tr.Txy;
+    float xyNear = tr.tXy + tr.Txy * nearFrac;
+    // The descent never overlaps the climb, so the last `approach` of it
+    // only starts once XY has all but arrived.
+    tr.tDown = max(tr.Tup, xyNear - overlap * tReach);
+    tr.T = max(xyEnd, tr.tDown + tr.Tdown);
+    float ratio;
+    r = checkTraj(tr, ratio);
+    if (r != CHECK_SPEED) {
+      return r;
+    }
+    tr.Txy *= ratio * SPEED_STRETCH;
+  }
+  return r;
 }
 
 // From a at carriage height za to c at zc, travelling no lower than zs. The
 // first liftClear of the climb and the last approach of the descent are
-// straight up and down. XY starts as early as the climb allows and the descent
-// as early as XY allows; if that cuts across the box, the overlap is reduced
-// step by step down to plain up-across-down.
+// straight up and down. Binary-searches for the earliest diagonal XY start
+// that clears the buffered box footprint (76.2 mm + GRIPPER_RADIUS_MM each side,
+// BOX_CLEARANCE_MM above boxTop).
 static bool planTransfer(Traj &tr, Point a, float za, Point c, float zc, float zs,
                          float liftClear, float approach)
 {
@@ -867,43 +1029,44 @@ static bool planTransfer(Traj &tr, Point a, float za, Point c, float zc, float z
   float up = tr.zs - tr.za;
   float down = tr.zs - tr.zc;
   tr.tUp = 0;
-  tr.Tup = durationFor(up, Z_SPEED, Z_ACC);
-  tr.Tdown = durationFor(down, Z_SPEED, Z_ACC);
-  float tLift = up > 0 ? tr.Tup * minJerkInv(min(liftClear, up) / up) : 0;
-  float tReach = down > approach ? tr.Tdown * minJerkInv((down - approach) / down) : 0;
+  planZSeg(up, Z_SPEED, Z_ACC, tr.Tup, tr.Rup);
+  planZSeg(down, Z_SPEED, Z_ACC, tr.Tdown, tr.Rdown);
+  float tLift = up > 0 ? scInv(min(liftClear, up) / up, tr.Tup, tr.Rup) : 0;
+  float tReach = down > approach ? scInv((down - approach) / down, tr.Tdown, tr.Rdown) : 0;
   float arcLen = hypot(tr.rc - tr.ra, (tr.ra + tr.rc) / 2 * tr.dth);
   float xyTime = durationFor(arcLen, XY_SPEED, XY_ACC);
   // Fraction of the XY move after which it is within ARRIVE_TOL_MM of c.
   float nearFrac = arcLen > ARRIVE_TOL_MM ? minJerkInv(1 - ARRIVE_TOL_MM / arcLen) : 0;
 
-  Check r = CHECK_BOX;
-  for (int k = OVERLAP_STEPS; k >= 0; k--) {
-    float overlap = (float)k / OVERLAP_STEPS;
-    tr.Txy = xyTime;
-    for (byte i = 0; i < SPEED_RETRIES; i++) {
-      tr.tXy = tLift + (1 - overlap) * (tr.Tup - tLift);
-      float xyEnd = tr.tXy + tr.Txy;
-      float xyNear = tr.tXy + tr.Txy * nearFrac;
-      // The descent never overlaps the climb, so the last `approach` of it
-      // only starts once XY has all but arrived.
-      tr.tDown = max(tr.Tup, xyNear - overlap * tReach);
-      tr.T = max(xyEnd, tr.tDown + tr.Tdown);
-      float ratio;
-      r = checkTraj(tr, ratio);
-      if (r == CHECK_OK) {
-        return true;
-      }
-      if (r != CHECK_SPEED) {
-        break;
-      }
-      tr.Txy *= ratio * SPEED_STRETCH;
-    }
-    if (r == CHECK_REACH) {
-      break;
+  Check r = tryOverlap(tr, 1.0f, tLift, tReach, xyTime, nearFrac);
+  if (r == CHECK_OK) {
+    return true;
+  }
+  if (r == CHECK_REACH) {
+    reportCheck(r);
+    return false;
+  }
+  r = tryOverlap(tr, 0.0f, tLift, tReach, xyTime, nearFrac);
+  if (r != CHECK_OK) {
+    reportCheck(r);
+    return false;
+  }
+  float lo = 0.0f, hi = 1.0f;
+  bool loLoaded = true;
+  for (byte i = 0; i < OVERLAP_ITERS; i++) {
+    float mid = (lo + hi) / 2;
+    if (tryOverlap(tr, mid, tLift, tReach, xyTime, nearFrac) == CHECK_OK) {
+      lo = mid;
+      loLoaded = true;
+    } else {
+      hi = mid;
+      loLoaded = false;
     }
   }
-  reportCheck(r);
-  return false;
+  if (!loLoaded) {
+    tryOverlap(tr, lo, tLift, tReach, xyTime, nearFrac);
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------- execution
@@ -943,42 +1106,56 @@ static void settleZ(long target)
   setTravelLimits();
 }
 
-// The servos trail the trajectory, and its last goal goes out at the
-// trajectory's near-zero end speed, so whatever gap is left would close at
-// MIN_SERVO_SPEED. Re-sends that goal fast enough to close the gap, then waits
-// until both joints read back there.
+// Waits until both joints read back within ARM_ARRIVE_COUNTS of the final
+// goal (or come to rest within ARM_SETTLE_COUNTS), continuing the same
+// proportional speed taper used during runTraj.
 static void waitArm()
 {
   float q[2] = {curT1, curT2};
   s16 target[2];
   jointCounts(q, target);
   u8 acc[2] = {0, 0};
-  bool resent = false;
+  int lastPos[2] = {-1, -1};
+  byte still = 0;
   unsigned long start = millis();
   while (millis() - start < ARM_ARRIVE_TIMEOUT_MS) {
     pollAbort();
     u16 speed[2];
     int worst = 0;
     bool read = true;
+    bool moved = false;
     for (byte i = 0; i < 2 && read; i++) {
       int pos = st.ReadPos(jointIds[i]);
-      read = pos >= 0;
+      read = pos >= 0 && pos < 4096;
+      if (!read) {
+        break;
+      }
+      if (lastPos[i] < 0 || abs(pos - lastPos[i]) > 1) {
+        moved = true;
+      }
+      lastPos[i] = pos;
       int gap = abs(pos - target[i]);
       worst = max(worst, gap);
       speed[i] = (u16)constrain(gap / ARM_CATCHUP_S, MIN_SERVO_SPEED, MAX_SERVO_SPEED);
     }
-    if (read && worst <= ARM_ARRIVE_COUNTS) {
-      return;
-    }
-    if (read && !resent) {
+    if (read) {
+      if (worst <= ARM_ARRIVE_COUNTS) {
+        return;
+      }
+      if (!moved && worst <= ARM_SETTLE_COUNTS) {
+        if (++still >= 3) {
+          return;
+        }
+      } else {
+        still = 0;
+      }
       st.SyncWritePosEx(jointIds, 2, target, speed, acc);
-      resent = true;
     }
     waitMs(ARM_POLL_MS);
   }
 }
 
-static void runTraj(const Traj &tr)
+static void runTraj(const Traj &tr, int preGripTarget = -1, float preGripLeadS = 0)
 {
   float q0[2];
   if (fabs(trajZ(tr, 0) - curZ) > START_TOL_MM || !trajJoints(tr, 0, q0[0], q0[1]) ||
@@ -986,6 +1163,9 @@ static void runTraj(const Traj &tr)
     Serial.println(F("Move doesn't start where the arm is"));
     halt();
   }
+  bool movesXY = !(tr.kind == TRANSFER && tr.Txy == 0);
+  bool preGripped = false;
+  int lag[2] = {0, 0};
   unsigned long t0 = millis();
   unsigned long lastTick = t0 - TICK_MS;
   unsigned long lastZ = t0 - Z_TICK_MS;
@@ -993,16 +1173,27 @@ static void runTraj(const Traj &tr)
     pollAbort();
     unsigned long now = millis();
     float t = (now - t0) / 1000.0;
+    if (preGripTarget >= 0 && !preGripped && t >= tr.T - preGripLeadS) {
+      gripTarget = preGripTarget;
+      gripStartPos = gripperOpen;
+      gripSkipWait = false;
+      moveGripper(preGripTarget);
+      gripStartMs = millis();
+      preGripped = true;
+    }
     if (now - lastZ >= Z_TICK_MS) {
       lastZ = now;
       trackZ(trajZ(tr, t + Z_LEAD_S));
+      if (!movesXY && t >= tr.T) {
+        break;
+      }
     }
-    if (now - lastTick >= TICK_MS) {
+    if (movesXY && now - lastTick >= TICK_MS) {
       lastTick = now;
       float q[2], qNow[2];
       if (trajJoints(tr, min(t + JOINT_LEAD_S, tr.T), q[0], q[1]) &&
           trajJoints(tr, min(t, tr.T), qNow[0], qNow[1])) {
-        sendJoints(q, qNow);
+        sendJoints(q, qNow, lag);
       }
       if (t >= tr.T) {
         break;
@@ -1011,43 +1202,84 @@ static void runTraj(const Traj &tr)
   }
   setZRate(0);
   settleZ(lround(trajZ(tr, tr.T) * STEPS_PER_MM));
-  waitArm();
-  curPos = robotToTable(fk(curT1, curT2));
+  if (preGripTarget >= 0 && !preGripped) {
+    gripTarget = preGripTarget;
+    gripStartPos = gripperOpen;
+    gripSkipWait = false;
+    moveGripper(preGripTarget);
+    gripStartMs = millis();
+  }
+  if (movesXY) {
+    waitArm();
+    curPos = robotToTable(fk(curT1, curT2));
+  }
   curZ = readZSteps() / STEPS_PER_MM;
 }
 
-static void runMove(const __FlashStringHelper *what, const Traj &tr)
+static void runMove(const __FlashStringHelper *what, const Traj &tr, int preGripTarget = -1,
+                    float preGripLeadS = 0)
 {
   Serial.print(what);
   Serial.print(F(" ("));
   Serial.print(tr.T, 1);
   Serial.println(F(" s)"));
-  runTraj(tr);
+  runTraj(tr, preGripTarget, preGripLeadS);
 }
 
 // ---------------------------------------------------------------- gripper waits
 
-static unsigned long gripStartMs = 0;
-
-// The next move is planned between startGripper and waitGripper, so the
-// planning time overlaps the gripper's travel.
 static void startGripper(int target)
 {
+  gripTarget = target;
+  gripStartPos = -1;
+  gripSkipWait = false;
+  if (gripperReady) {
+    int pos = readPosRetry(GRIPPER_ID);
+    if (pos >= 0 && pos < 4096) {
+      gripStartPos = pos;
+      if (abs(pos - target) <= GRIP_ARRIVE_COUNTS) {
+        gripSkipWait = true;
+        return;
+      }
+    }
+  }
   moveGripper(target);
   gripStartMs = millis();
 }
 
 static void waitGripper()
 {
-  if (!gripperReady) {
+  if (!gripperReady || gripSkipWait) {
     return;
   }
   while (millis() - gripStartMs < GRIP_MIN_MS) {
     pollAbort();
   }
+  int minMove = gripStartPos >= 0 ? min(GRIP_MIN_MOVE_COUNTS, abs(gripTarget - gripStartPos) / 5)
+                                  : 0;
+  int refPos = -1;
+  byte still = 0;
   while (millis() - gripStartMs < GRIP_TIMEOUT_MS) {
     pollAbort();
-    if (st.ReadMove(GRIPPER_ID) == 0) {
+    int pos = st.ReadPos(GRIPPER_ID);
+    int moving = st.ReadMove(GRIPPER_ID);
+    if (pos >= 0 && pos < 4096) {
+      bool progressed = gripStartPos < 0 || abs(pos - gripStartPos) >= minMove ||
+                        abs(pos - gripTarget) <= GRIP_ARRIVE_COUNTS;
+      if (progressed) {
+        if (moving == 0) {
+          return;
+        }
+        if (refPos >= 0 && abs(pos - refPos) <= GRIP_STILL_COUNTS) {
+          if (++still >= GRIP_STILL_POLLS) {
+            return;
+          }
+        } else {
+          refPos = pos;
+          still = 0;
+        }
+      }
+    } else if (moving == 0 && gripStartPos < 0) {
       return;
     }
     waitMs(GRIP_POLL_MS);
@@ -1084,6 +1316,23 @@ static void readLine(char *buf, byte size)
   buf[n] = 0;
 }
 
+// Waits until the user sends 'h' to start homing Z.
+static void promptHome()
+{
+  flushInput();
+  while (true) {
+    Serial.println();
+    Serial.println(F("Not homed. Type h, then Enter, to home Z."));
+    char buf[16];
+    readLine(buf, sizeof(buf));
+    if ((buf[0] == 'h' || buf[0] == 'H') && buf[1] == '\0') {
+      return;
+    }
+    Serial.print(F("Must home first (type h): "));
+    Serial.println(buf);
+  }
+}
+
 // Returns the box top above the table, mm.
 static float promptHeight()
 {
@@ -1115,11 +1364,13 @@ static float cruiseHeightZ()
   return zForHeight(max(boxTop + BOX_CLEARANCE_MM, CRUISE_MIN_MM));
 }
 
-// The first time, swings in joint space from the power-up pose to above the
-// pick point (into trajA, at the current Z), then plans the descent onto the
-// part into trajB. Climbs to travel height first only if starting over the box.
-static bool planToPick()
+// Pre-plans every move in the cycle up front (Swing on cycle 1, Down, Carry
+// directly to release height, merged Rise+Wiggle, and Park) so there is zero
+// CPU planning delay anywhere during motion.
+static bool planCycle()
 {
+  float placeZ = zForHeight(boxTop + PLACE_LIFT_MM);
+  float carryZ = zForHeight(boxTop + BOX_CLEARANCE_MM);
   Point from = curPos;
   float fromZ = curZ;
   float travelZ = minHeightAt(from) > 0 ? cruiseHeightZ() : fromZ;
@@ -1129,67 +1380,60 @@ static bool planToPick()
       reportCheck(CHECK_REACH);
       return false;
     }
-    if (!planJointMove(trajA, t1, t2)) {
+    if (!planJointMove(trajSwing, t1, t2)) {
       return false;
     }
-    trajEnd(trajA, from, fromZ);
+    trajEnd(trajSwing, from, fromZ);
   }
-  return planTransfer(trajB, from, fromZ, PICK, Z_MIN_MM, travelZ, LIFT_CLEAR_MM,
-                      PICK_APPROACH_MM);
+  if (!planTransfer(trajDown, from, fromZ, PICK, Z_MIN_MM, travelZ, LIFT_CLEAR_MM,
+                    PICK_APPROACH_MM)) {
+    return false;
+  }
+  Point p;
+  float z;
+  trajEnd(trajDown, p, z);
+  if (!planTransfer(trajCarry, p, z, PLACE, placeZ, carryZ, LIFT_CLEAR_MM, 0)) {
+    return false;
+  }
+  trajEnd(trajCarry, p, z);
+  float retreatZ = max(trajCarry.zs, zForHeight(boxTop + CUBE_HEIGHT_MM + CUBE_CLEARANCE_MM));
+  float cubeClearZ = zForHeight(boxTop + CUBE_HEIGHT_MM);
+  if (!planWiggle(trajWiggle, p, z, retreatZ, cubeClearZ)) {
+    return false;
+  }
+  trajEnd(trajWiggle, p, z);
+  return planTransfer(trajPark, p, z, PICK, z, z, 0, 0);
 }
 
 static bool runCycle()
 {
-  float placeZ = zForHeight(boxTop + PLACE_LIFT_MM);
-  Point end;
-  float endZ;
+  if (!homed) {
+    Serial.println(F("Robot is not homed"));
+    return false;
+  }
 
   Serial.println(F("Opening gripper"));
   startGripper(gripperOpen);
-  if (!planToPick()) {
+  if (!planCycle()) {
     return false;
   }
   waitGripper();
   if (!armPlaced) {
-    runMove(F("Swinging over the pick point"), trajA);
+    runMove(F("Swinging over the pick point"), trajSwing);
     armPlaced = true;
   }
-  runMove(F("Moving down to the part"), trajB);
+  runMove(F("Moving down to the part"), trajDown, gripperClose, GRIP_PRECLOSE_S);
 
   Serial.println(F("Gripping"));
-  startGripper(gripperClose);
-  // The carry stops PLACE_APPROACH_MM above the drop, so the arm has settled
-  // over the target before the straight-down placement starts.
-  float hoverZ = placeZ + PLACE_APPROACH_MM;
-  trajEnd(trajB, end, endZ);
-  if (!planTransfer(trajA, end, endZ, PLACE, hoverZ, cruiseHeightZ(), LIFT_CLEAR_MM, 0) ||
-      !planTransfer(trajB, PLACE, hoverZ, PLACE, placeZ, hoverZ, 0, 0)) {
-    return false;
-  }
   waitGripper();
-  runMove(F("Carrying to the box"), trajA);
-  runMove(F("Lowering onto the box"), trajB);
+  runMove(F("Carrying to the box"), trajCarry);
 
   Serial.println(F("Releasing"));
   startGripper(gripperOpen);
-  float retreatZ = max(trajA.zs, zForHeight(boxTop + CUBE_HEIGHT_MM + CUBE_CLEARANCE_MM));
-  if (!planTransfer(trajB, curPos, curZ, curPos, retreatZ, retreatZ, 0, 0)) {
-    return false;
-  }
-  trajEnd(trajB, end, endZ);
-  if (!planWiggle(trajA, end, endZ)) {
-    return false;
-  }
   waitGripper();
-  runMove(F("Rising"), trajB);
-  runMove(F("Wiggle"), trajA);
-
+  runMove(F("Rising and wiggle"), trajWiggle);
   // Parks over the pick point, out of the way of the box, for the next cycle.
-  trajEnd(trajA, end, endZ);
-  if (!planTransfer(trajB, end, endZ, PICK, endZ, endZ, 0, 0)) {
-    return false;
-  }
-  runMove(F("Parking over the pick point"), trajB);
+  runMove(F("Parking over the pick point"), trajPark);
   return true;
 }
 
@@ -1203,6 +1447,10 @@ void setup()
   digitalWrite(Z_EN_PIN, Z_ENABLED_LEVEL);
   pinMode(Z_EN_PIN, OUTPUT);
   pinMode(Z_HOME_PIN, INPUT_PULLUP);
+  zStepPort = portOutputRegister(digitalPinToPort(Z_STEP_PIN));
+  zStepMask = digitalPinToBitMask(Z_STEP_PIN);
+  zHomePort = portInputRegister(digitalPinToPort(Z_HOME_PIN));
+  zHomeMask = digitalPinToBitMask(Z_HOME_PIN);
 
   Serial.begin(115200);
   Serial2.begin(BUS_BAUD);
@@ -1217,10 +1465,6 @@ void setup()
     return;
   }
   initGripper();
-  if (!homeZ()) {
-    return;
-  }
-  curZ = readZSteps() / STEPS_PER_MM;
   ready = true;
 }
 
@@ -1228,6 +1472,14 @@ void loop()
 {
   if (!ready) {
     return;
+  }
+  if (!homed) {
+    promptHome();
+    if (!homeZ()) {
+      return;
+    }
+    curZ = readZSteps() / STEPS_PER_MM;
+    homed = true;
   }
   boxTop = promptHeight();
   if (!runCycle()) {

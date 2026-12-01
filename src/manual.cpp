@@ -30,10 +30,22 @@
 //   F            swing the elbow to the other side, tool stays at the same XY
 //   O            open the gripper
 //   C            close the gripper
+//   1            move XY over the cube (PICK), without changing Z
+//   2            move XY above the target (PLACE), without changing Z
 // Replies:
 //   P x y z t1 t2   table-frame position (mm) and joint angles (deg), every REPORT_MS
 //   I <text>        info
 //   E <text>        error or limit hit
+
+struct Point {
+  float x, y;
+};
+
+// ---------------------------------------------------------------- presets
+
+// Table frame, mm; kept in sync with PICK / PLACE in main.cpp.
+static const Point PICK = {136.0, 84.0};   // cube
+static const Point PLACE = {-45.0, 159.0}; // target
 
 // ---------------------------------------------------------------- arm
 
@@ -118,7 +130,7 @@ static const byte Z_SWITCH_PRESSED = HIGH;
 static const float LEAD_MM = 8.0;
 static const float PULSES_PER_REV = 1600;
 static const float STEPS_PER_MM = PULSES_PER_REV / LEAD_MM;
-static const float Z_TRAVEL_MM = 150.0;
+static const float Z_TRAVEL_MM = 143.0;
 static const float Z_MAX_MM = 0.0;
 static const float Z_MIN_MM = -Z_TRAVEL_MM;
 // Table to grip point with the carriage at the top switch. Not measured yet.
@@ -157,10 +169,6 @@ SMS_STS st;
 static u8 jointIds[2] = {SHOULDER_ID, ELBOW_ID};
 
 // ---------------------------------------------------------------- state
-
-struct Point {
-  float x, y;
-};
 
 static bool ready = false;
 static int elbowDir = 1;
@@ -685,6 +693,33 @@ static void startFlip()
   }
 }
 
+// Joint-space move to a table-frame XY preset without changing Z. Keeps the
+// current elbow side if it fits inside the limits, else tries the other side.
+static void startGoto(Point targetTable, const __FlashStringHelper *name)
+{
+  Point p = tableToRobot(targetTable);
+  int dir = swinging ? swingDir : elbowDir;
+  float t1, t2;
+  if (!ikSolve(p, dir, t1, t2) || limitExcess(t1, t2) > 0 ||
+      fabs(t2) < ELBOW_MIN_BEND_DEG) {
+    dir = -dir;
+    if (!ikSolve(p, dir, t1, t2) || limitExcess(t1, t2) > 0 ||
+        fabs(t2) < ELBOW_MIN_BEND_DEG) {
+      Serial.print(F("E can't reach "));
+      Serial.println(name);
+      return;
+    }
+  }
+  swingT1 = t1;
+  swingT2 = t2;
+  swingDir = dir;
+  swinging = true;
+  vx = vy = 0;
+  xyBlocked = false;
+  Serial.print(F("I moving to "));
+  Serial.println(name);
+}
+
 static void stepSwing()
 {
   float d1 = swingT1 - curT1;
@@ -693,14 +728,20 @@ static void stepSwing()
   if (far <= FLIP_DEG_PER_TICK) {
     sendJoints(swingT1, swingT2);
     pos = fk(swingT1, swingT2);
+    bool flipped = (elbowDir != swingDir);
     elbowDir = swingDir;
     swinging = false;
-    Serial.print(F("I elbow side "));
-    Serial.println(elbowDir > 0 ? F("+") : F("-"));
+    if (flipped) {
+      Serial.print(F("I elbow side "));
+      Serial.println(elbowDir > 0 ? F("+") : F("-"));
+    } else {
+      Serial.println(F("I arrived"));
+    }
     return;
   }
   float k = FLIP_DEG_PER_TICK / far;
   sendJoints(curT1 + d1 * k, curT2 + d2 * k);
+  pos = fk(curT1, curT2);
 }
 
 static void jogZ(float dt)
@@ -793,6 +834,8 @@ static void handleLine(char *s)
     break;
   case 'O': moveGripper(gripperOpen); break;
   case 'C': moveGripper(gripperClose); break;
+  case '1': startGoto(PICK, F("cube")); break;
+  case '2': startGoto(PLACE, F("target")); break;
   default: Serial.println(F("E unknown command")); break;
   }
 }

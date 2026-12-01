@@ -28,15 +28,13 @@ static const float PLACE_LIFT_MM = 0.25 * MM_PER_INCH;
 // Box footprint is square to the table frame.
 static const float BOX_SIZE_MM = 76.2;
 // Gripper body extent around the grip centre, added to the box footprint.
-static const float GRIPPER_RADIUS_MM = 15.0;
+static const float GRIPPER_RADIUS_MM = 21.0;
 // Gripper bottom above the box top whenever the gripper is over the box,
 // except for the final vertical drop at PLACE.
-static const float BOX_CLEARANCE_MM = 2.5;
+static const float BOX_CLEARANCE_MM = 5.5;
 static const float PLACE_XY_TOL_MM = 1.0;
-// Straight up just enough to clear the table before climbing diagonally, and
-// minimum height above the table before descending onto the part at PICK.
+// Straight up just enough to clear the table before climbing diagonally.
 static const float LIFT_CLEAR_MM = 2.0;
-static const float PICK_APPROACH_MM = 40.0;
 // After the release the gripper rises to travel height, but at least this far
 // above the top of the cube sitting on the box, before dancing over it.
 static const float CUBE_HEIGHT_MM = 20.0;
@@ -993,8 +991,7 @@ static bool planCycle()
     }
     trajEnd(trajSwing, from, fromZ);
   }
-  if (!planTransfer(trajDown, from, fromZ, PICK, Z_MIN_MM,
-                    max(fromZ, Z_MIN_MM + PICK_APPROACH_MM), LIFT_CLEAR_MM)) {
+  if (!planTransfer(trajDown, from, fromZ, PICK, Z_MIN_MM, fromZ, 0)) {
     return false;
   }
   Point p;

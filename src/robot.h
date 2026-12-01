@@ -238,8 +238,12 @@ static void initGripper(bool protocolLog = false)
   st.EnableTorque(GRIPPER_ID, 1);
   gripperReady = true;
   if (protocolLog) {
-    Serial.println(F("I gripper ready"));
+    Serial.print(F("I "));
   }
+  Serial.print(F("Gripper open="));
+  Serial.print(gripperOpen);
+  Serial.print(F(" close="));
+  Serial.println(gripperClose);
 }
 
 // ---------------------------------------------------------------- Z stepper

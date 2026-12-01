@@ -1,9 +1,4 @@
-#include <Arduino.h>
-#include <EEPROM.h>
-#include <SCServo.h>
-#include <limits.h>
-#include <math.h>
-#include <util/atomic.h>
+#include "robot.h"
 
 // SCARA Cartesian jog. Driven by host/jog.py over USB serial (115200).
 //
@@ -20,13 +15,12 @@
 // direction pushes a joint into its limit, the tool slides along the
 // direction the other joint can still move instead of stopping.
 //
-// Z is 0 at the top limit switch and negative going down (carriage travel,
-// plus Z_TOOL_OFFSET in reports).
+// Z is 0 at the top limit switch and negative going down (carriage travel).
 //
 // Commands (one per line):
 //   V vx vy vz   jog velocity, mm/s, table frame. Resend at least every WATCHDOG_MS.
 //   S            stop now
-//   H            home Z (without a switch: current Z becomes the top)
+//   H            home Z
 //   F            swing the elbow to the other side, tool stays at the same XY
 //   O            open the gripper
 //   C            close the gripper
@@ -38,53 +32,18 @@
 //   I <text>        info
 //   E <text>        error or limit hit
 
-struct Point {
-  float x, y;
-};
-
 // ---------------------------------------------------------------- presets
 
-// Table frame, mm; kept in sync with PICK / PLACE in main.cpp.
-static const Point PICK = {136.0, 84.0};   // cube
-static const Point PLACE = {-45.0, 159.0}; // target
-static const float MEASURE_Z_MM = -75.0;   // straight out (0, 0), 75 mm down
+static const float MEASURE_Z_MM = -75.0; // straight out (0, 0), 75 mm down
 
-// ---------------------------------------------------------------- arm
-
-static const float L1 = 90.72;  // shoulder axis to elbow axis, mm
-static const float L2 = 111.01; // elbow axis to grip centre, mm
-
-static const byte SHOULDER_ID = 1;
-static const byte ELBOW_ID = 2;
-
-// From the config.cpp jog test: +1 if "+" turns counter-clockwise viewed from above.
-static const int SHOULDER_SIGN = 1;
-static const int ELBOW_SIGN = 1;
-
-static const float SHOULDER_LIMIT_DEG = 90.0;
-static const float ELBOW_LIMIT_DEG = 85.0;
-// Servo EEPROM limits written by config.cpp 'l' (95 and 90 deg).
-static const int SHOULDER_EEPROM_COUNTS = 1081;
-static const int ELBOW_EEPROM_COUNTS = 1024;
-
-static const int CENTER = 2048;
-static const float COUNTS_PER_DEG = 4096.0 / 360.0;
-
-// Robot base yaw: clockwise from the table frame, viewed from above.
-static const float BASE_YAW_DEG = 23.541508;
+// ---------------------------------------------------------------- arm / gripper / Z
 
 // Elbow side used when the arm starts within ELBOW_SIDE_BAND_DEG of straight
 // (-1 = clockwise viewed from above). Starting inside the band swings to that
 // side, bent by ELBOW_SIDE_BAND_DEG, with the F flip motion.
 static const int PREFERRED_ELBOW_DIR = -1;
 static const float ELBOW_SIDE_BAND_DEG = 5.0;
-// Jogging keeps the elbow at least this bent. Dead straight, the arm can't
-// move radially at all (singular), and could cross to the other side.
-static const float ELBOW_MIN_BEND_DEG = 2.0;
 
-// Per-joint speed cap for jogging; the whole step is scaled down to keep the
-// tool's direction. Below the servos' ~300 deg/s.
-static const float MAX_JOINT_SPEED_DEG = 240.0;
 // Damped least squares: damping in mm (Jacobian units, mm/rad). Only bites
 // near the straight-arm singularity, where it trades accuracy for bounded
 // joint motion.
@@ -94,81 +53,23 @@ static const byte IK_ITERATIONS = 3;
 static const float IK_TOL_MM = 0.001;
 // Elbow flip swing speed: 1.2 deg per 20 ms tick = 60 deg/s.
 static const float FLIP_DEG_PER_TICK = 1.2;
-// Speed 0 means full speed to the servo, so never send it.
-static const u16 MIN_SERVO_SPEED = 50;   // counts/s
-static const u16 MAX_SERVO_SPEED = 3400; // counts/s
 static const float SERVO_SPEED_MARGIN = 1.25;
 
-static const byte READ_TRIES = 5;
-
-// ---------------------------------------------------------------- gripper
-
-static const byte GRIPPER_ID = 3;
-// Taught by config.cpp 'l' into MCU EEPROM (same layout as config/main).
-static const int GRIPPER_EEPROM_ADDR = 0;
-static const uint16_t GRIPPER_EEPROM_MAGIC = 0x4731; // 'G' '1'
-struct GripperEeprom {
-  uint16_t magic;
-  uint16_t open;
-  uint16_t close;
-};
-static int gripperOpen = 0;
-static int gripperClose = 0;
 static const u16 GRIPPER_SPEED = 1000; // counts/s
 static const byte GRIPPER_ACC = 50;
 
-// ---------------------------------------------------------------- Z
-
-static const byte Z_STEP_PIN = 2;
-static const byte Z_DIR_PIN = 3;
-// Flip if "up" moves the carriage down.
-static const byte Z_UP_LEVEL = HIGH;
-
-// Top limit switch, normally closed to GND, so a broken wire reads as pressed.
-static const byte Z_HOME_PIN = 8;
-static const bool Z_HOME_ENABLED = true;
-static const byte Z_SWITCH_PRESSED = HIGH;
-
-static const float LEAD_MM = 8.0;
-static const float PULSES_PER_REV = 1600;
-static const float STEPS_PER_MM = PULSES_PER_REV / LEAD_MM;
-static const float Z_TRAVEL_MM = 143.0;
-static const float Z_MAX_MM = 0.0;
-static const float Z_MIN_MM = -Z_TRAVEL_MM;
-// Table to grip point with the carriage at the top switch. Not measured yet.
-static const float Z_TOOL_OFFSET = 0.0;
-
-static const unsigned int STEP_PULSE_US = 5;
-static const unsigned int DIR_SETUP_US = 10;
-
 static const float Z_HOME_SPEED = 5.0;    // mm/s
 static const float Z_HOME_CLEAR_MM = 5.0; // mm below the switch after home
-
-// Timer1 at /8 prescale: 2 MHz, so 65535 ticks (~31 steps/s) is the slowest rate.
-static const float TIMER_HZ = 2000000.0;
-static const float MIN_STEP_RATE = 31.0;
-static const uint16_t MIN_STEP_TICKS = 100;
 
 // ---------------------------------------------------------------- jog
 
 static const float XY_MAX_SPEED = 100.0; // mm/s
 static const float XY_ACC = 600.0;       // mm/s^2
-static const float Z_MAX_SPEED = 40.0;  // mm/s
+static const float Z_MAX_SPEED = 40.0;   // mm/s
 static const float Z_ACC = 100.0;        // mm/s^2
 
-static const unsigned long TICK_MS = 20;
 static const unsigned long REPORT_MS = 100;
 static const unsigned long WATCHDOG_MS = 300;
-
-// ---------------------------------------------------------------- bus
-
-// TX2 = pin 16, RX2 = pin 17. Don't call Serial2.end(): the driver board pulls
-// an undriven TX line low and corrupts the bus.
-static const unsigned long BUS_BAUD = 1000000;
-
-SMS_STS st;
-
-static u8 jointIds[2] = {SHOULDER_ID, ELBOW_ID};
 
 // ---------------------------------------------------------------- state
 
@@ -190,60 +91,8 @@ static int swingDir = 1;
 static bool zBlocked = false;
 static bool zMoving = false;
 static float zTargetMm = 0;
-static bool gripperReady = false;
-
-static volatile long zSteps = 0;
-static volatile long zMinSteps = lround(Z_MIN_MM * STEPS_PER_MM);
-static volatile long zMaxSteps = lround(Z_MAX_MM * STEPS_PER_MM);
-static volatile int8_t zDir = 0;
-static int8_t zDirSet = 0;
 
 // ---------------------------------------------------------------- kinematics
-
-static float wrapPi(float a)
-{
-  while (a > PI) {
-    a -= TWO_PI;
-  }
-  while (a < -PI) {
-    a += TWO_PI;
-  }
-  return a;
-}
-
-// dir +1 / -1 picks which side the elbow bends to. No joint limit check.
-static bool ikSolve(Point p, int dir, float &t1, float &t2)
-{
-  float c2 = (p.x * p.x + p.y * p.y - L1 * L1 - L2 * L2) / (2 * L1 * L2);
-  if (c2 > 1.0 || c2 < -1.0) {
-    return false;
-  }
-  float a2 = dir * acos(c2);
-  float a1 = atan2(p.y, p.x) - HALF_PI - atan2(L2 * sin(a2), L1 + L2 * cos(a2));
-  t1 = degrees(wrapPi(a1));
-  t2 = degrees(a2);
-  return true;
-}
-
-static Point fk(float t1, float t2)
-{
-  float a1 = radians(t1) + HALF_PI;
-  float a12 = a1 + radians(t2);
-  return {L1 * cos(a1) + L2 * cos(a12), L1 * sin(a1) + L2 * sin(a12)};
-}
-
-static const float BASE_COS = cos(radians(BASE_YAW_DEG));
-static const float BASE_SIN = sin(radians(BASE_YAW_DEG));
-
-static Point tableToRobot(Point p)
-{
-  return {BASE_COS * p.x - BASE_SIN * p.y, BASE_SIN * p.x + BASE_COS * p.y};
-}
-
-static Point robotToTable(Point p)
-{
-  return {BASE_COS * p.x + BASE_SIN * p.y, -BASE_SIN * p.x + BASE_COS * p.y};
-}
 
 // Tool distance from the shoulder axis for an elbow angle.
 static float reachAt(float t2)
@@ -310,12 +159,6 @@ static float limitExcess(float t1, float t2)
   return max(0.0f, fabs(t1) - SHOULDER_LIMIT_DEG) + max(0.0f, fabs(t2) - ELBOW_LIMIT_DEG);
 }
 
-static s16 toCounts(float deg, int sign, int eepromCounts)
-{
-  long c = CENTER + lround(sign * deg * COUNTS_PER_DEG);
-  return (s16)constrain(c, CENTER - eepromCounts, CENTER + eepromCounts);
-}
-
 // The side the elbow is physically on; dead straight counts as preferred.
 static int elbowSideOf(float t2)
 {
@@ -326,30 +169,6 @@ static int elbowSideOf(float t2)
 }
 
 // ---------------------------------------------------------------- servos
-
-static int readPosRetry(byte id)
-{
-  for (byte i = 0; i < READ_TRIES; i++) {
-    int v = st.ReadPos(id);
-    if (v >= 0) {
-      return v;
-    }
-    delay(5);
-  }
-  return -1;
-}
-
-static int readWordRetry(byte id, byte addr)
-{
-  for (byte i = 0; i < READ_TRIES; i++) {
-    int v = st.readWord(id, addr);
-    if (v >= 0) {
-      return v;
-    }
-    delay(5);
-  }
-  return -1;
-}
 
 // Streams one tick's worth of motion: speed is set so each joint arrives
 // about when the next goal is sent.
@@ -403,36 +222,6 @@ static bool initArm()
   return true;
 }
 
-// The arm still runs if this fails; O and C then reply with an error.
-static void initGripper()
-{
-  int raw = readPosRetry(GRIPPER_ID);
-  if (raw < 0) {
-    Serial.println(F("E gripper (ID 3) not responding"));
-    return;
-  }
-  int lo = readWordRetry(GRIPPER_ID, SMS_STS_MIN_ANGLE_LIMIT_L);
-  int hi = readWordRetry(GRIPPER_ID, SMS_STS_MAX_ANGLE_LIMIT_L);
-  if (lo < 0 || hi < 0) {
-    Serial.println(F("E gripper angle limit read failed"));
-    return;
-  }
-  GripperEeprom slot;
-  EEPROM.get(GRIPPER_EEPROM_ADDR, slot);
-  if (slot.magic != GRIPPER_EEPROM_MAGIC || slot.open == slot.close ||
-      !((slot.open == (uint16_t)lo && slot.close == (uint16_t)hi) ||
-        (slot.open == (uint16_t)hi && slot.close == (uint16_t)lo))) {
-    Serial.println(F("E gripper open/close missing or mismatched; run config.cpp 'l'"));
-    return;
-  }
-  gripperOpen = slot.open;
-  gripperClose = slot.close;
-  st.WritePosEx(GRIPPER_ID, raw, MIN_SERVO_SPEED, 0);
-  st.EnableTorque(GRIPPER_ID, 1);
-  gripperReady = true;
-  Serial.println(F("I gripper ready"));
-}
-
 static void moveGripper(int target)
 {
   if (!gripperReady) {
@@ -442,104 +231,7 @@ static void moveGripper(int target)
   st.WritePosEx(GRIPPER_ID, target, GRIPPER_SPEED, GRIPPER_ACC);
 }
 
-// ---------------------------------------------------------------- Z stepper
-
-static void initZTimer()
-{
-  ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-  {
-    TCCR1A = 0;
-    TCCR1B = _BV(WGM12) | _BV(CS11); // CTC, /8
-    OCR1A = 65535;
-    TCNT1 = 0;
-    TIMSK1 = _BV(OCIE1A);
-  }
-}
-
-ISR(TIMER1_COMPA_vect)
-{
-  int8_t d = zDir;
-  if (d == 0) {
-    return;
-  }
-  if (d > 0) {
-    if (zSteps >= zMaxSteps) {
-      return;
-    }
-    if (Z_HOME_ENABLED && digitalRead(Z_HOME_PIN) == Z_SWITCH_PRESSED) {
-      return;
-    }
-  } else if (zSteps <= zMinSteps) {
-    return;
-  }
-  digitalWrite(Z_STEP_PIN, HIGH);
-  delayMicroseconds(STEP_PULSE_US);
-  digitalWrite(Z_STEP_PIN, LOW);
-  zSteps += d;
-}
-
-static long readZSteps()
-{
-  long s;
-  ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-  {
-    s = zSteps;
-  }
-  return s;
-}
-
-static void setZSteps(long s)
-{
-  ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-  {
-    zSteps = s;
-  }
-}
-
-static void setZLimits(long lo, long hi)
-{
-  ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-  {
-    zMinSteps = lo;
-    zMaxSteps = hi;
-  }
-}
-
-// Signed steps/s, positive = up. The ISR enforces the soft limits.
-static void setZRate(float stepsPerSec)
-{
-  float rate = fabs(stepsPerSec);
-  int8_t dir = 0;
-  if (rate >= MIN_STEP_RATE) {
-    dir = stepsPerSec > 0 ? 1 : -1;
-  }
-  if (dir != zDirSet) {
-    zDir = 0;
-    if (dir != 0) {
-      digitalWrite(Z_DIR_PIN, dir > 0 ? Z_UP_LEVEL : !Z_UP_LEVEL);
-      delayMicroseconds(DIR_SETUP_US);
-    }
-    zDirSet = dir;
-  }
-  if (dir == 0) {
-    return;
-  }
-  uint16_t top = (uint16_t)constrain(TIMER_HZ / rate, (float)MIN_STEP_TICKS, 65535.0f) - 1;
-  ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-  {
-    OCR1A = top;
-    // In CTC mode a compare value below the counter would wait for a full wrap.
-    if (TCNT1 >= top) {
-      TCNT1 = 0;
-    }
-    zDir = dir;
-  }
-}
-
-static bool zSwitchPressed()
-{
-  return digitalRead(Z_HOME_PIN) == Z_SWITCH_PRESSED;
-}
+// ---------------------------------------------------------------- homing
 
 // Moves up until the switch closes. Fails after maxMm without finding it.
 static bool seekSwitch(float speed, float maxMm)
@@ -570,12 +262,6 @@ static bool homeZ()
 {
   vz = 0;
   setZRate(0);
-  if (!Z_HOME_ENABLED) {
-    setZSteps(lround(Z_MAX_MM * STEPS_PER_MM));
-    homed = true;
-    Serial.println(F("I no Z switch: current Z set as the top"));
-    return true;
-  }
   Serial.println(F("I homing Z"));
   setZLimits(LONG_MIN, LONG_MAX);
   bool ok = seekSwitch(Z_HOME_SPEED, Z_TRAVEL_MM + 10);
@@ -672,6 +358,16 @@ static void jogXY(float dt)
   xyBlocked = !moved;
 }
 
+static void beginSwing(float t1, float t2, int dir)
+{
+  swingT1 = t1;
+  swingT2 = t2;
+  swingDir = dir;
+  swinging = true;
+  vx = vy = 0;
+  xyBlocked = false;
+}
+
 // Joint-space swing to elbow side dir. Keeps the tool's XY when the elbow is
 // bent at least ELBOW_SIDE_BAND_DEG; closer to straight it also bends to that
 // angle, keeping the tool's direction from the shoulder (moves < 0.2 mm).
@@ -686,11 +382,7 @@ static bool startSwing(int dir)
   if (!ikSolve(p, dir, t1, t2) || limitExcess(t1, t2) > 0) {
     return false;
   }
-  swingT1 = t1;
-  swingT2 = t2;
-  swingDir = dir;
-  swinging = true;
-  vx = vy = 0;
+  beginSwing(t1, t2, dir);
   return true;
 }
 
@@ -708,37 +400,26 @@ static void startFlip()
 static void startGoto(Point targetTable, const __FlashStringHelper *name)
 {
   Point p = tableToRobot(targetTable);
-  int dir = swinging ? swingDir : elbowDir;
+  int baseDir = swinging ? swingDir : elbowDir;
   float t1, t2;
-  if (!ikSolve(p, dir, t1, t2) || limitExcess(t1, t2) > 0 ||
-      fabs(t2) < ELBOW_MIN_BEND_DEG) {
-    dir = -dir;
-    if (!ikSolve(p, dir, t1, t2) || limitExcess(t1, t2) > 0 ||
-        fabs(t2) < ELBOW_MIN_BEND_DEG) {
-      Serial.print(F("E can't reach "));
+  for (byte i = 0; i < 2; i++) {
+    int dir = i ? -baseDir : baseDir;
+    if (ikSolve(p, dir, t1, t2) && limitExcess(t1, t2) <= 0 &&
+        fabs(t2) >= ELBOW_MIN_BEND_DEG) {
+      beginSwing(t1, t2, dir);
+      Serial.print(F("I moving to "));
       Serial.println(name);
       return;
     }
   }
-  swingT1 = t1;
-  swingT2 = t2;
-  swingDir = dir;
-  swinging = true;
-  vx = vy = 0;
-  xyBlocked = false;
-  Serial.print(F("I moving to "));
+  Serial.print(F("E can't reach "));
   Serial.println(name);
 }
 
 // Joint-space move to straight out (0, 0) with Z at MEASURE_Z_MM.
 static void startMeasure()
 {
-  swingT1 = 0;
-  swingT2 = 0;
-  swingDir = elbowSideOf(0);
-  swinging = true;
-  vx = vy = 0;
-  xyBlocked = false;
+  beginSwing(0, 0, elbowSideOf(0));
   zTargetMm = constrain(MEASURE_Z_MM, Z_MIN_MM, Z_MAX_MM);
   zMoving = true;
   zBlocked = false;
@@ -818,7 +499,7 @@ static void report()
   Serial.print(' ');
   Serial.print(p.y, 2);
   Serial.print(' ');
-  Serial.print(readZSteps() / STEPS_PER_MM + Z_TOOL_OFFSET, 2);
+  Serial.print(readZSteps() / STEPS_PER_MM, 2);
   Serial.print(' ');
   Serial.print(curT1, 1);
   Serial.print(' ');
@@ -930,10 +611,7 @@ static unsigned long lastReportMs = 0;
 
 void setup()
 {
-  pinMode(Z_STEP_PIN, OUTPUT);
-  pinMode(Z_DIR_PIN, OUTPUT);
-  digitalWrite(Z_STEP_PIN, LOW);
-  pinMode(Z_HOME_PIN, INPUT_PULLUP);
+  initZPins();
 
   Serial.begin(115200);
   Serial2.begin(BUS_BAUD);
@@ -946,7 +624,7 @@ void setup()
   if (!initArm()) {
     return;
   }
-  initGripper();
+  initGripper(true);
   ready = true;
   lastTickMs = millis();
   Serial.println(F("I press H to home Z before moving"));

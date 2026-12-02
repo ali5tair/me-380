@@ -3,9 +3,10 @@
 // SCARA pick-and-place demo, run from the PlatformIO serial monitor (115200).
 // On power-up waits for serial command h to home Z to the top (nothing else
 // runs until Z is homed). Then, in a loop: asks for the target box
-// height (0.5, 2 or 4 in), picks the part off the table at PICK, places it on
-// the box at PLACE, rises, does a little dance and asks again. Type s at any
-// time during motion to stop everything.
+// height (0.5, 2 or 4 in; add n to skip the dance), picks the part off the
+// table at PICK, places it on the box at PLACE, rises, optionally does a
+// little dance and asks again. Type s at any time during motion to stop
+// everything.
 //
 // Frames and joint conventions are the same as manual.cpp: table frame XY in
 // mm with the origin on the shoulder axis, +Y along the base plate's forward
@@ -945,36 +946,60 @@ static void promptHome()
   }
 }
 
-// Returns the box top above the table, mm.
-static float promptHeight()
+// Returns the box top above the table, mm, and sets skipDance if 'n' was given.
+static float promptHeight(bool &skipDance)
 {
   flushInput();
   while (true) {
     Serial.println();
-    Serial.println(F("Target height in inches? Type 0.5, 2 or 4, then Enter."));
+    Serial.println(F("Target height in inches? Type 0.5, 2 or 4 (add n to skip dance), then Enter."));
     char buf[16];
     readLine(buf, sizeof(buf));
     char *end;
     float v = strtod(buf, &end);
     if (end != buf) {
-      for (float h : TARGET_HEIGHTS_IN) {
-        if (fabs(v - h) < 0.01) {
-          Serial.print(F("Target height "));
-          Serial.print(h, 1);
-          Serial.println(F(" in"));
-          return h * MM_PER_INCH;
+      char *p = end;
+      while (*p == ' ' || *p == '\t') {
+        p++;
+      }
+      bool noDance = false;
+      bool tailOk = (*p == '\0');
+      if (*p == 'n' || *p == 'N') {
+        p++;
+        while (*p == ' ' || *p == '\t') {
+          p++;
+        }
+        if (*p == '\0') {
+          noDance = true;
+          tailOk = true;
+        }
+      }
+      if (tailOk) {
+        for (float h : TARGET_HEIGHTS_IN) {
+          if (fabs(v - h) < 0.01) {
+            skipDance = noDance;
+            Serial.print(F("Target height "));
+            Serial.print(h, 1);
+            Serial.print(F(" in"));
+            if (noDance) {
+              Serial.print(F(" (no dance)"));
+            }
+            Serial.println();
+            return h * MM_PER_INCH;
+          }
         }
       }
     }
-    Serial.print(F("Not one of the heights: "));
+    Serial.print(F("Invalid input (expected 0.5, 2 or 4, optional n): "));
     Serial.println(buf);
   }
 }
 
 // Pre-plans every move in the cycle up front (Swing on cycle 1, Down, Carry
-// directly to release height, merged Rise+Wiggle, and Park) so there is zero
-// CPU planning delay anywhere during motion.
-static bool planCycle()
+// directly to release height, merged Rise+Wiggle and Park, or merged Rise+Park
+// when skipDance is true) so there is zero CPU planning delay anywhere during
+// motion.
+static bool planCycle(bool skipDance)
 {
   float placeZ = zForHeight(boxTop + PLACE_LIFT_MM);
   float carryZ = zForHeight(boxTop + BOX_CLEARANCE_MM);
@@ -1001,8 +1026,11 @@ static bool planCycle()
     return false;
   }
   trajEnd(trajCarry, p, z);
-  float retreatZ = max(trajCarry.zs, zForHeight(boxTop + CUBE_HEIGHT_MM + CUBE_CLEARANCE_MM));
+  float retreatZ = min(Z_CEILING_MM, max(trajCarry.zs, zForHeight(boxTop + CUBE_HEIGHT_MM + CUBE_CLEARANCE_MM)));
   float cubeClearZ = zForHeight(boxTop + CUBE_HEIGHT_MM);
+  if (skipDance) {
+    return planTransfer(trajPark, p, z, PICK, retreatZ, retreatZ, max(0.0f, cubeClearZ - z));
+  }
   if (!planWiggle(trajWiggle, p, z, retreatZ, cubeClearZ)) {
     return false;
   }
@@ -1010,7 +1038,7 @@ static bool planCycle()
   return planTransfer(trajPark, p, z, PICK, z, z, 0);
 }
 
-static bool runCycle()
+static bool runCycle(bool skipDance)
 {
   if (!homed) {
     Serial.println(F("Robot is not homed"));
@@ -1019,7 +1047,7 @@ static bool runCycle()
 
   Serial.println(F("Opening gripper"));
   startGripper(gripperOpen);
-  if (!planCycle()) {
+  if (!planCycle(skipDance)) {
     return false;
   }
   waitGripper();
@@ -1036,10 +1064,15 @@ static bool runCycle()
   Serial.println(F("Releasing"));
   startGripper(gripperOpen);
   waitGripper();
-  runMove(F("Rising and wiggle"), trajWiggle);
-  waitMs(POST_WIGGLE_PAUSE_MS);
-  // Parks over the pick point, out of the way of the box, for the next cycle.
-  runMove(F("Parking over the pick point"), trajPark);
+  if (skipDance) {
+    // Rises clear of the released cube and parks over the pick point.
+    runMove(F("Rising and parking over the pick point"), trajPark);
+  } else {
+    runMove(F("Rising and wiggle"), trajWiggle);
+    waitMs(POST_WIGGLE_PAUSE_MS);
+    // Parks over the pick point, out of the way of the box, for the next cycle.
+    runMove(F("Parking over the pick point"), trajPark);
+  }
   return true;
 }
 
@@ -1078,8 +1111,9 @@ void loop()
     curZ = readZSteps() / STEPS_PER_MM;
     homed = true;
   }
-  boxTop = promptHeight();
-  if (!runCycle()) {
+  bool skipDance = false;
+  boxTop = promptHeight(skipDance);
+  if (!runCycle(skipDance)) {
     Serial.println(F("Cycle cancelled"));
   }
 }

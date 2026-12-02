@@ -47,8 +47,8 @@ static const float BASE_YAW_DEG = 23.541508;
 
 // Dead straight, the arm can't move radially at all (singular).
 static const float ELBOW_MIN_BEND_DEG = 2.0;
-// Below the servos' ~300 deg/s.
-static const float MAX_JOINT_SPEED_DEG = 240.0;
+// Near the servos' ~299 deg/s (MAX_SERVO_SPEED = 3400 counts/s).
+static const float MAX_JOINT_SPEED_DEG = 290.0;
 
 // Speed 0 means full speed to the servo, so never send it.
 static const u16 MIN_SERVO_SPEED = 50;   // counts/s
@@ -88,7 +88,8 @@ static const byte Z_HOME_PIN = 8;
 static const byte Z_SWITCH_PRESSED = HIGH;
 
 static const float LEAD_MM = 8.0;
-static const float PULSES_PER_REV = 1600;
+// Stepper driver DIP switches must be set to 800 pulses/rev (1/4 microstep).
+static const float PULSES_PER_REV = 800;
 static const float STEPS_PER_MM = PULSES_PER_REV / LEAD_MM;
 static const float Z_TRAVEL_MM = 143.0;
 static const float Z_MAX_MM = 0.0;
@@ -98,7 +99,7 @@ static const unsigned int STEP_PULSE_US = 5;
 static const unsigned int DIR_SETUP_US = 10;
 
 // Timer1 at /8 prescale: 2 MHz, so 65535 ticks (~31 steps/s) is the slowest rate
-// and MIN_STEP_TICKS = 58 gives 34,483 steps/s (172.4 mm/s) max.
+// and MIN_STEP_TICKS = 58 gives 34,483 steps/s (344.8 mm/s) max.
 static const float TIMER_HZ = 2000000.0;
 static const float MIN_STEP_RATE = 31.0;
 static const uint16_t MIN_STEP_TICKS = 58;

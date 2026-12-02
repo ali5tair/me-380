@@ -43,7 +43,7 @@ static const float CUBE_CLEARANCE_MM = 3.0;
 
 // Gripper waits end once the jaws have actually moved toward target and either
 // reached it or stalled firmly on the part (never earlier than GRIP_MIN_MS).
-static const unsigned long GRIP_MIN_MS = 60;
+static const unsigned long GRIP_MIN_MS = 30;
 static const unsigned long GRIP_TIMEOUT_MS = 450;
 static const unsigned long GRIP_POLL_MS = 10;
 static const int GRIP_ARRIVE_COUNTS = 4;
@@ -51,7 +51,7 @@ static const int GRIP_MIN_MOVE_COUNTS = 20;
 static const int GRIP_STILL_COUNTS = 4;
 static const byte GRIP_STILL_POLLS = 2;
 // Start closing the gripper this far before the descent finishes: at 50 ms
-// before touchdown Z is already 0.18 mm above the table (seated around the cube).
+// before touchdown Z is already 1.32 mm above the table (seated around the cube).
 static const float GRIP_PRECLOSE_S = 0.05;
 
 // Wiggle dance: polar figure-8 sweeping into the open workspace from PLACE,
@@ -59,25 +59,28 @@ static const float GRIP_PRECLOSE_S = 0.05;
 static const float WIGGLE_SIZE_MM = 80.0;           // arc width along the shoulder swing
 static const float WIGGLE_RADIAL_SHIFT_MM = 16.0;   // outward radial offset at mid-loop
 static const float WIGGLE_RADIAL_AMP_MM = 10.0;     // radial figure-8 half-amplitude
-static const float WIGGLE_LOOPS = 2;
-static const float WIGGLE_TIME_S = 2.10;
+static const float WIGGLE_LOOPS = 1;
+static const float WIGGLE_TIME_S = 0.83;
 // Easing from rest to the steady loop speed, and back.
-static const float WIGGLE_RAMP_S = 0.28;
+static const float WIGGLE_RAMP_S = 0.10;
 static const float WIGGLE_BOB_MM = 10.0;
-static const unsigned long POST_WIGGLE_PAUSE_MS = 350;
+static const unsigned long POST_WIGGLE_PAUSE_MS = 0;
 
 // ---------------------------------------------------------------- motion
 
-static const float XY_SPEED = 700.0;  // mm/s, cruise
-static const float XY_ACC = 4500.0;   // mm/s^2, peak
+static const float XY_SPEED = 840.0;   // mm/s, cruise (peaks ~284 deg/s, under 290 deg/s cap)
+static const float XY_ACC = 12000.0;   // mm/s^2, peak
 // Z uses an S-curve cruise profile (ramp-cruise-ramp) so it holds top speed
 // like a trapezoid while easing gently to zero velocity and acceleration.
-// Must stay below the Timer1 ceiling (TIMER_HZ / MIN_STEP_TICKS / STEPS_PER_MM = 172.4 mm/s).
-static const float Z_SPEED = 160.0;   // mm/s, cruise
-static const float Z_ACC = 750.0;     // mm/s^2, peak
+// Must stay below the Timer1 ceiling (TIMER_HZ / MIN_STEP_TICKS / STEPS_PER_MM = 344.8 mm/s).
+// Separate up/down limits: climbing fights gravity and stalls much earlier than descending.
+static const float Z_UP_SPEED = 180.0;    // mm/s, cruise (against gravity)
+static const float Z_UP_ACC = 1000.0;     // mm/s^2, peak
+static const float Z_DOWN_SPEED = 240.0;  // mm/s, cruise (gravity-assisted)
+static const float Z_DOWN_ACC = 2000.0;   // mm/s^2, peak
 // Joint-space move from the power-up pose.
-static const float JOINT_SPEED_DEG = 60.0;
-static const float JOINT_ACC_DEG = 200.0;
+static const float JOINT_SPEED_DEG = 180.0;
+static const float JOINT_ACC_DEG = 800.0;
 
 // Binary-search iterations to find the earliest safe diagonal XY/Z overlap.
 static const byte OVERLAP_ITERS = 5;
@@ -93,7 +96,7 @@ static const float Z_RATE_MARGIN = 1.5;
 // Servo goals are sent this far ahead along the trajectory; speeds are set
 // closed-loop from actual servo positions to close any lag continuously.
 static const float JOINT_LEAD_S = 0.06;
-static const float Z_SETTLE_SPEED = 10.0; // mm/s
+static const float Z_SETTLE_SPEED = 24.0; // mm/s
 static const unsigned long Z_SETTLE_TIMEOUT_MS = 3000;
 // After each XY move, wait until both joints read back within ARM_ARRIVE_COUNTS
 // (or come to rest within ARM_SETTLE_COUNTS) before the next move starts.
@@ -101,7 +104,7 @@ static const int ARM_ARRIVE_COUNTS = 3;
 static const int ARM_SETTLE_COUNTS = 6;
 static const float ARM_CATCHUP_S = JOINT_LEAD_S;
 static const unsigned long ARM_ARRIVE_TIMEOUT_MS = 250;
-static const unsigned long ARM_POLL_MS = 10;
+static const unsigned long ARM_POLL_MS = 5;
 // A move that starts farther than this from where the arm is would jump.
 static const float START_TOL_MM = 1.0;
 static const float START_TOL_DEG = 1.0;
@@ -111,7 +114,7 @@ static const float START_TOL_DEG = 1.0;
 // Elbow side for every move (-1 = clockwise viewed from above).
 static const int ELBOW_DIR = -1;
 
-static const u16 GRIPPER_SPEED = 3000; // counts/s
+static const u16 GRIPPER_SPEED = MAX_SERVO_SPEED; // counts/s
 static const byte GRIPPER_ACC = 0;
 
 // Highest Z after homing, so motion never presses the switch.
@@ -119,7 +122,7 @@ static const float Z_CEILING_MM = -10.0;
 // Gripper bottom above the table at Z_MAX_MM; at Z_MIN_MM it is on the table.
 static const float GRIP_HEIGHT_AT_TOP_MM = Z_TRAVEL_MM;
 
-static const float Z_HOME_SPEED = 15.0; // mm/s
+static const float Z_HOME_SPEED = 20.0; // mm/s
 // Step down this far with the switch reading pressed: if it is still
 // pressed, there is no switch.
 static const float Z_PROBE_MM = 3.0;
@@ -593,7 +596,7 @@ static bool planWiggle(Traj &tr, Point centre, float za, float zs, float clearZ)
   tr.zs = min(Z_CEILING_MM, max(zs, za));
   float up = tr.zs - tr.za;
   tr.tUp = 0;
-  planZSeg(up, Z_SPEED, Z_ACC, tr.Tup, tr.Rup);
+  planZSeg(up, Z_UP_SPEED, Z_UP_ACC, tr.Tup, tr.Rup);
   float clearUp = max(0.0f, min(clearZ, tr.zs) - tr.za);
   tr.tXy = up > 0 ? scInv(clearUp / up, tr.Tup, tr.Rup) : 0;
   tr.Txy = WIGGLE_TIME_S;
@@ -644,8 +647,8 @@ static bool planTransfer(Traj &tr, Point a, float za, Point c, float zc, float z
   float up = tr.zs - tr.za;
   float down = tr.zs - tr.zc;
   tr.tUp = 0;
-  planZSeg(up, Z_SPEED, Z_ACC, tr.Tup, tr.Rup);
-  planZSeg(down, Z_SPEED, Z_ACC, tr.Tdown, tr.Rdown);
+  planZSeg(up, Z_UP_SPEED, Z_UP_ACC, tr.Tup, tr.Rup);
+  planZSeg(down, Z_DOWN_SPEED, Z_DOWN_ACC, tr.Tdown, tr.Rdown);
   float tLift = up > 0 ? scInv(min(liftClear, up) / up, tr.Tup, tr.Rup) : 0;
   float arcLen = hypot(tr.rc - tr.ra, (tr.ra + tr.rc) / 2 * tr.dth);
   float xyTime, xyRamp;
@@ -689,8 +692,9 @@ static bool planTransfer(Traj &tr, Point a, float za, Point c, float zc, float z
 static void trackZ(float zMm)
 {
   float rate = (zMm * STEPS_PER_MM - readZSteps()) / Z_LEAD_S;
-  float maxRate = Z_SPEED * Z_RATE_MARGIN * STEPS_PER_MM;
-  setZRate(constrain(rate, -maxRate, maxRate));
+  float maxUp = Z_UP_SPEED * Z_RATE_MARGIN * STEPS_PER_MM;
+  float maxDown = Z_DOWN_SPEED * Z_RATE_MARGIN * STEPS_PER_MM;
+  setZRate(constrain(rate, -maxDown, maxUp));
 }
 
 // Creeps the last few steps, with a temporary soft limit at the target so the
